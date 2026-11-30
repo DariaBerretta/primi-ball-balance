@@ -31,7 +31,8 @@ SOURCE="/primi-ball-balance/eventCameraStream/$CAMERA/source:o"
 BASE="/primi-ball-balance/moveEnetOFK/$CAMERA"
 MOVENET_BASE="/movenet"
 
-for file in "$PYTHON" "$CPP" "$MOVENET" "$CHECKPOINT"; do
+# for file in "$PYTHON" "$CPP" "$MOVENET" "$CHECKPOINT"; do
+for file in "$PYTHON" "$CPP" "$MOVENET"; do
   [[ -f "$file" ]] || { echo "[ERROR] Missing file: $file" >&2; exit 1; }
 done
 [[ -x "$PYTHON" && -x "$CPP" ]] || {
