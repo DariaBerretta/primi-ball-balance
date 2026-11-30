@@ -155,7 +155,7 @@ struct Shared {
 };
 
 // Translate the hpe-core 13-joint message and mask unobserved/invalid joints.
-// The Python sidecar always transmits one SKLT label followed by 39 values.
+// hpe-core MoveEnet transmits one SKLT label followed by 39 values.
 bool decode(const yarp::os::Bottle &msg, const Config &cfg,
             hpecore::skeleton13 &pose, hpecore::confidence13 &confidence) {
     if (msg.size() != 2 || msg.get(0).asString() != "SKLT") return false;
@@ -308,17 +308,15 @@ void networkIO(Exchange &exchange, const Config &cfg,
         } else if (phase == Phase::Waiting) {
             const yarp::os::Bottle *message = input.read(false);
             if (message) {
-                yarp::os::Stamp stamp;
-                if (input.getEnvelope(stamp) &&
-                    stamp.getCount() == exchange.sequence &&
-                    std::abs(stamp.getTime() - exchange.sourceTime) <= 1e-4) {
-                    exchange.pose = {};
-                    exchange.confidence = {};
-                    exchange.valid = decode(*message, cfg, exchange.pose,
-                                            exchange.confidence);
-                    if (exchange.valid) ++exchange.replies;
-                    exchange.phase.store(Phase::ReplyReady, std::memory_order_release);
-                }
+                // Upstream MoveEnet returns latency rather than the request stamp.
+                // The single exchange slot retains the original EROS timestamps.
+                // A timeout stops the pipeline; no replacement request is sent.
+                exchange.pose = {};
+                exchange.confidence = {};
+                exchange.valid = decode(*message, cfg, exchange.pose,
+                                        exchange.confidence);
+                if (exchange.valid) ++exchange.replies;
+                exchange.phase.store(Phase::ReplyReady, std::memory_order_release);
             }
             if (exchange.phase.load(std::memory_order_relaxed) == Phase::Waiting &&
                 Clock::now() - sent > std::chrono::seconds(10)) {
