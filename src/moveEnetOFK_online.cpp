@@ -15,6 +15,7 @@
 #include <yarp/sig/Image.h>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -23,8 +24,6 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
-#include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -92,25 +91,35 @@ struct Config {
     }
 };
 
-// Keep each worker close to its requested frequency without catching up in a burst.
+// Independent scheduling; missed deadlines do not generate backlogged work.
 struct Rate {
-    Clock::duration step;
+    Clock::duration period;
     Clock::time_point next = Clock::now();
-    explicit Rate(double hz) : step(std::chrono::duration_cast<Clock::duration>(
+    explicit Rate(double hz) : period(std::chrono::duration_cast<Clock::duration>(
         std::chrono::duration<double>(1.0 / hz))) {}
-    void wait() {
-        next += step;
-        std::this_thread::sleep_until(next);
-        if (next < Clock::now() - std::chrono::seconds(1)) next = Clock::now();
+    bool due(Clock::time_point now) {
+        if (now < next) return false;
+        next = now + period;
+        return true;
     }
 };
 
-struct Pending {
-    int sequence;
-    double time, sourceTime;
-    Clock::time_point sent;
+// A single request/reply slot transfers ownership between the processing
+// thread and the MoveEnet I/O thread. Release/acquire ensures neither thread
+// touches a frame or detection while the other owns it; no mutex is required.
+enum class Phase { Free, FrameReady, Waiting, ReplyReady };
+struct Exchange {
+    std::atomic<Phase> phase{Phase::Free};
+    cv::Mat image;  // One 8-bit network frame; EROS and SAE are never copied.
+    int sequence = 0;
+    double time = 0, sourceTime = 0;
+    hpecore::skeleton13 pose{};
+    hpecore::confidence13 confidence{};
+    bool valid = false, timedOut = false;
+    std::atomic<std::uint64_t> requests{0}, replies{0};
 };
 
+// Only the processing thread accesses surfaces, flow and Kalman state.
 struct Shared {
     explicit Shared(const Config &config) : cfg(config) {
         eros.init(cfg.width, cfg.height, 7, 0.3);
@@ -122,7 +131,7 @@ struct Shared {
             if (cfg.spatialMs > 0)
                 filter.use_spatial_filter(cfg.spatialMs * 0.001, cfg.noiseRadius);
         }
-        // Value-initialize hpe-core's history arrays before initializing LC.
+        // hpe-core's latency-compensation histories must be zero-initialized.
         if (!tracker.initialise({cfg.pu, cfg.muD, cfg.muV, cfg.useLC ? 1.0 : 0.0}))
             throw std::runtime_error("Cannot initialize hpe-core Kalman filter");
         lastDetection.fill(-1.0);
@@ -130,27 +139,19 @@ struct Shared {
     }
 
     Config cfg;
-    ev::vNoiseFilter filter;           // Accessed by acquisition only.
-    std::mutex surfacesMutex;        // Protects EROS, SAE and their timestamps.
+    ev::vNoiseFilter filter;
     ev::EROS eros;
     hpecore::SAE sae;
     double time = 0, sourceTime = 0;
 
-    std::mutex trackerMutex;         // Protects the fused and raw skeletons.
     hpecore::multiJointLatComp tracker{};
     hpecore::pwtripletvelocity flow{};
     hpecore::skeleton13 rawPose{};
     hpecore::confidence13 rawConf{}, confidence{};
     std::array<double, 13> lastDetection{};
-    double rawTime = -1;
-
-    std::mutex requestMutex;         // One pending GPU request, never a queue.
-    std::optional<Pending> pending;
-    int nextSequence = 0;
-    bool inferenceTimedOut = false;  // Read by main only after joining workers.
-
-    std::atomic<std::uint64_t> rawEvents{0}, usedEvents{0};
-    std::atomic<std::uint64_t> requests{0}, replies{0}, results{0}, steps{0};
+    double rawTime = -1, previousFlowTime = 0;
+    int nextSequence = 0, flowSequence = 0, imageSequence = 0;
+    std::uint64_t rawEvents = 0, usedEvents = 0, results = 0, steps = 0;
 };
 
 // Translate the hpe-core 13-joint message and mask unobserved/invalid joints.
@@ -207,240 +208,209 @@ void publishImage(yarp::os::BufferedPort<yarp::sig::ImageOf<Pixel>> &port,
     port.write();
 }
 
-// readAll() is the same API used by EDPR-APRIL. Group by original packet
-// identity so that SAE/LC retain packet timestamps if AE timestamps are off.
-void acquire(Shared &s, ev::window<ev::AE> &input) {
-    struct Event { int x, y; double time; };
-    std::vector<Event> accepted;
-    double epoch = 0, previousTime = 0;
-    while (!stopping && input.isRunning()) {
-        input.readAll(true);
-        if (stopping || !input.isRunning()) break;
-        ev::window<ev::AE>::iterator cursor = input.begin();
-        const ev::window<ev::AE>::iterator end = input.end();
-        while (cursor != end && !stopping) {
-            const ev::window<ev::AE>::iterator first = cursor;
-            const double sourceTime = cursor.timestamp();
-            const double packetId = cursor.packetID();
-            unsigned int lastTick = 0;
-            do {
-                if (ev::ts_status) lastTick = cursor->ts;
-                ++cursor;
-            } while (cursor != end && cursor.timestamp() == sourceTime &&
-                     cursor.packetID() == packetId);
+// Pull all available events without blocking the 200 Hz processing loop.
+// ev::window owns its YARP receive thread; this application thread alone
+// updates EROS/SAE, so accepted events can be applied immediately.
+void acquire(Shared &s, ev::window<ev::AE> &input, double &epoch, double &previousTime) {
+    const ev::info info = input.readAll(false);
+    if (!info.count) return;
 
-            // Reversing the event clock would invalidate Kalman history.
-            if (!std::isfinite(sourceTime) || sourceTime <= 0 ||
-                (previousTime > 0 && sourceTime + 0.001 < previousTime)) {
-                std::cerr << "[ERROR] Invalid or reversed event timestamp\n";
-                stopping = true;
+    ev::window<ev::AE>::iterator cursor = input.begin();
+    const ev::window<ev::AE>::iterator end = input.end();
+    while (cursor != end) {
+        const ev::window<ev::AE>::iterator first = cursor;
+        const double sourceTime = cursor.timestamp();
+        const double packetId = cursor.packetID();
+        unsigned int lastTick = 0;
+        do {
+            if (ev::ts_status) lastTick = cursor->ts;
+            ++cursor;
+        } while (cursor != end && cursor.timestamp() == sourceTime &&
+                 cursor.packetID() == packetId);
+
+        // Packet-level timing is required when individual AE timestamps are off.
+        // A reversed timestamp would invalidate the Kalman velocity history.
+        if (!std::isfinite(sourceTime) || sourceTime <= 0 ||
+            (previousTime > 0 && sourceTime + 0.001 < previousTime)) {
+            std::cerr << "[ERROR] Invalid or reversed event timestamp\n";
+            stopping = 1;
+            return;
+        }
+        previousTime = sourceTime;
+        if (epoch == 0) epoch = sourceTime;
+        const double time = 1.0 + sourceTime - epoch;
+
+        for (ev::window<ev::AE>::iterator it = first; it != cursor; ++it) {
+            const ev::AE &event = *it;
+            ++s.rawEvents;
+            const int x = event.x, y = event.y;
+            // The native filter indexes image matrices: reject invalid pixels.
+            if (x < 0 || y < 0 || x >= s.cfg.width || y >= s.cfg.height)
+                continue;
+            double eventTime = time;
+            if (ev::ts_status) {
+                const double age = ev::deltaS(static_cast<int>(lastTick),
+                                               static_cast<int>(event.ts));
+                if (age >= 0 && age < 2) eventTime -= age;
+            }
+            if (s.cfg.noise && !s.filter.check(x, y, event.p, eventTime))
+                continue;
+            s.eros.update(x, y);
+            s.sae.update(x, y, eventTime);
+            ++s.usedEvents;
+        }
+        // EROS, SAE and their clock advance together in the same thread.
+        s.time = time;
+        s.sourceTime = sourceTime;
+    }
+}
+
+// The processing thread prepares a frame only when the previous request has
+// completed. The I/O thread never accesses EROS or the Kalman tracker.
+void request(Shared &s, Exchange &exchange) {
+    if (s.time == 0 || exchange.phase.load(std::memory_order_acquire) != Phase::Free)
+        return;
+
+    // Keep EDPR-APRIL network preprocessing: CV_8U + 5x5 blur, no normalization.
+    s.eros.getSurface().convertTo(exchange.image, CV_8U);
+    cv::GaussianBlur(exchange.image, exchange.image, cv::Size(5, 5), 0);
+    exchange.sequence = ++s.nextSequence;
+    exchange.time = s.time;
+    exchange.sourceTime = s.sourceTime;
+    exchange.phase.store(Phase::FrameReady, std::memory_order_release);
+}
+
+// Only this thread sends images and receives Python replies. A single slot
+// permits one in-flight inference; waiting for Python never blocks optical flow.
+void networkIO(Exchange &exchange, const Config &cfg,
+               yarp::os::BufferedPort<Mono> &output, BottlePort &input) {
+    Clock::time_point sent;
+    while (!stopping) {
+        const Phase phase = exchange.phase.load(std::memory_order_acquire);
+        if (phase == Phase::FrameReady) {
+            if (!output.getOutputCount()) {
+                exchange.image.release();
+                exchange.phase.store(Phase::Free, std::memory_order_release);
+            } else {
+                Mono &target = output.prepare();
+                target.resize(exchange.image.cols, exchange.image.rows);
+                cv::Mat view(target.height(), target.width(), CV_8UC1,
+                             target.getRawImage(), target.getRowSize());
+                exchange.image.copyTo(view);
+                yarp::os::Stamp stamp(exchange.sequence, exchange.sourceTime);
+                output.setEnvelope(stamp);
+                output.write();
+                exchange.image.release();
+                sent = Clock::now();
+                ++exchange.requests;
+                exchange.phase.store(Phase::Waiting, std::memory_order_release);
+            }
+        } else if (phase == Phase::Waiting) {
+            const yarp::os::Bottle *message = input.read(false);
+            if (message) {
+                yarp::os::Stamp stamp;
+                if (input.getEnvelope(stamp) &&
+                    stamp.getCount() == exchange.sequence &&
+                    std::abs(stamp.getTime() - exchange.sourceTime) <= 1e-4) {
+                    exchange.pose = {};
+                    exchange.confidence = {};
+                    exchange.valid = decode(*message, cfg, exchange.pose,
+                                            exchange.confidence);
+                    if (exchange.valid) ++exchange.replies;
+                    exchange.phase.store(Phase::ReplyReady, std::memory_order_release);
+                }
+            }
+            if (exchange.phase.load(std::memory_order_relaxed) == Phase::Waiting &&
+                Clock::now() - sent > std::chrono::seconds(10)) {
+                std::cerr << "[ERROR] MoveEnet response timed out\n";
+                exchange.timedOut = true;
+                stopping.store(true);
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+// Apply a delayed position measurement at its ORIGINAL image time. The same
+// processing thread later propagates the corrected state using SAE velocities.
+void receive(Shared &s, Exchange &exchange, BottlePort &rawOutput) {
+    if (exchange.phase.load(std::memory_order_acquire) != Phase::ReplyReady)
+        return;
+    if (exchange.valid) {
+        const hpecore::skeleton13 &pose = exchange.pose;
+        const hpecore::confidence13 &conf = exchange.confidence;
+        const double time = exchange.time;
+        s.rawPose = pose;
+        s.rawConf = conf;
+        s.rawTime = time;
+        bool detected = false;
+        for (int j : joints) {
+            if (conf[j] == 0 || time <= s.lastDetection[j]) continue;
+            if (!s.tracker.poseIsInitialised()) {
+                // Initialize once, then correct subsequent detections at capture time.
+                s.tracker.set(pose, time);
+                for (int k : joints) if (conf[k]) {
+                    s.lastDetection[k] = time;
+                    s.confidence[k] = conf[k];
+                }
+                detected = true;
                 break;
             }
-            previousTime = sourceTime;
-            if (epoch == 0) epoch = sourceTime;
-            const double time = 1.0 + sourceTime - epoch;
-            accepted.clear();
-            std::uint64_t received = 0;
-            for (ev::window<ev::AE>::iterator it = first; it != cursor; ++it) {
-                ++received;
-                const ev::AE &event = *it;
-                const int x = event.x, y = event.y;
-                // Native filters index matrices directly: bound checking is essential.
-                if (x < 0 || y < 0 || x >= s.cfg.width || y >= s.cfg.height)
-                    continue;
-                double eventTime = time;
-                if (ev::ts_status) {
-                    const double age = ev::deltaS(static_cast<int>(lastTick),
-                                                   static_cast<int>(event.ts));
-                    if (age >= 0 && age < 2) eventTime -= age;
-                }
-                if (s.cfg.noise && !s.filter.check(x, y, event.p, eventTime))
-                    continue;
-                accepted.push_back({x, y, eventTime});
-            }
-            // Filter outside the mutex; apply accepted events under one lock.
-            {
-                std::lock_guard<std::mutex> lock(s.surfacesMutex);
-                for (const Event &event : accepted) {
-                    s.eros.update(event.x, event.y);
-                    s.sae.update(event.x, event.y, event.time);
-                }
-                s.time = time;
-                s.sourceTime = sourceTime;
-            }
-            s.rawEvents += received;
-            s.usedEvents += accepted.size();
+            s.tracker.updateFromPosition(
+                static_cast<hpecore::jointName>(j), pose[j], time);
+            s.lastDetection[j] = time;
+            s.confidence[j] = conf[j];
+            detected = true;
         }
-    }
-    stopping = true;
-}
-
-// The GPU receives only one 8-bit EROS image per request. If it is still
-// computing the previous frame, skip the new frame rather than queueing it.
-void request(Shared &s, yarp::os::BufferedPort<Mono> &output) {
-    Rate rate(s.cfg.fNet);
-    while (!stopping) {
-        if (output.getOutputCount()) {
-            bool available = false;
-            {
-                std::lock_guard<std::mutex> lock(s.requestMutex);
-                available = !s.pending;
-                if (s.pending && Clock::now() - s.pending->sent >
-                    std::chrono::seconds(10)) {
-                    std::cerr << "[ERROR] MoveEnet response timed out\n";
-                    s.inferenceTimedOut = true;
-                    stopping = true;
-                }
-            }
-            if (available && !stopping) {
-                cv::Mat image;
-                double time = 0, sourceTime = 0;
-                {
-                    std::lock_guard<std::mutex> lock(s.surfacesMutex);
-                    if (s.time > 0) {
-                        s.eros.getSurface().convertTo(image, CV_8U);
-                        time = s.time;
-                        sourceTime = s.sourceTime;
-                    }
-                }
-                if (!image.empty()) {
-                    // EDPR-APRIL network preprocessing: CV_8U + 5x5 blur,
-                    // without min-max normalization or 255x rescaling.
-                    cv::GaussianBlur(image, image, cv::Size(5, 5), 0);
-                    int sequence;
-                    {
-                        std::lock_guard<std::mutex> lock(s.requestMutex);
-                        sequence = ++s.nextSequence;
-                        s.pending = Pending{sequence, time, sourceTime, Clock::now()};
-                    }
-                    Mono &target = output.prepare();
-                    target.resize(image.cols, image.rows);
-                    cv::Mat view(target.height(), target.width(), CV_8UC1,
-                                 target.getRawImage(), target.getRowSize());
-                    image.copyTo(view);
-                    yarp::os::Stamp stamp(sequence, sourceTime);
-                    output.setEnvelope(stamp);
-                    output.write();
-                    ++s.requests;
-                }
-            }
-        }
-        rate.wait();
-    }
-}
-
-// Match the original EROS frame stamp before correcting the delayed Kalman
-// state. Store raw network measurements separately for the red overlay.
-void receive(Shared &s, BottlePort &input, BottlePort &rawOutput) {
-    while (!stopping) {
-        const yarp::os::Bottle *msg = input.read(true);
-        if (!msg) break;
-        yarp::os::Stamp stamp;
-        if (!input.getEnvelope(stamp)) continue;
-        Pending request;
-        {
-            std::lock_guard<std::mutex> lock(s.requestMutex);
-            if (!s.pending || stamp.getCount() != s.pending->sequence ||
-                std::abs(stamp.getTime() - s.pending->sourceTime) > 1e-4)
-                continue;
-            request = *s.pending;
-            s.pending.reset();
-        }
-        hpecore::skeleton13 pose{};
-        hpecore::confidence13 conf{};
-        if (!decode(*msg, s.cfg, pose, conf)) continue;
-        bool detected = false;
-        {
-            std::lock_guard<std::mutex> lock(s.trackerMutex);
-            s.rawPose = pose;
-            s.rawConf = conf;
-            s.rawTime = request.time;
-            for (int j : joints) {
-                if (conf[j] == 0 || request.time <= s.lastDetection[j]) continue;
-                if (!s.tracker.poseIsInitialised()) {
-                    // Initialize once from the first valid full pose.
-                    s.tracker.set(pose, request.time);
-                    for (int k : joints) if (conf[k]) {
-                        s.lastDetection[k] = request.time;
-                        s.confidence[k] = conf[k];
-                    }
-                    detected = true;
-                    break;
-                }
-                s.tracker.updateFromPosition(
-                    static_cast<hpecore::jointName>(j), pose[j], request.time);
-                s.lastDetection[j] = request.time;
-                s.confidence[j] = conf[j];
-                detected = true;
-            }
-        }
-        ++s.replies;
         if (detected) ++s.results;
-        publishPose(rawOutput, "SKLT", pose, conf, request.sequence, request.sourceTime);
+        publishPose(rawOutput, "SKLT", pose, conf, exchange.sequence,
+                    exchange.sourceTime);
     }
+    exchange.phase.store(Phase::Free, std::memory_order_release);
 }
 
-// Estimate only active joint ROIs directly from the shared SAE; no surface
-// clone is made. The vector overload avoids the 1.4 factor in hpe-core's
-// skeleton13 overload. Lock tracker then surfaces consistently.
+// hpe-core computes velocity only around valid joints, reading SAE directly.
+// The vector overload has no 1.4 multiplier. Velocity propagation then updates
+// the same latency-compensated Kalman state corrected by receive().
 void opticalFlow(Shared &s, BottlePort &output) {
-    Rate rate(s.cfg.fFlow);
-    double previousTime = 0;
-    int sequence = 0;
-    while (!stopping) {
-        hpecore::skeleton13 pose{};
-        hpecore::confidence13 conf{};
-        double sourceTime = 0;
-        bool updated = false;
-        {
-            std::lock_guard<std::mutex> trackerLock(s.trackerMutex);
-            std::lock_guard<std::mutex> surfaceLock(s.surfacesMutex);
-            const double time = s.time;
-            if (time > previousTime) {
-                previousTime = time;
-                sourceTime = s.sourceTime;
-                if (!s.tracker.poseIsInitialised()) {
-                    s.flow.prev_update_ts = time;
-                } else {
-                    pose = s.tracker.query();
-                    std::vector<hpecore::joint> positions;
-                    std::vector<int> ids;
-                    positions.reserve(joints.size());
-                    ids.reserve(joints.size());
-                    for (int j : joints) {
-                        if (s.lastDetection[j] < 0 ||
-                            time <= s.lastDetection[j] ||
-                            time - s.lastDetection[j] > s.cfg.timeout) continue;
-                        positions.push_back(pose[j]);
-                        ids.push_back(j);
-                    }
-                    const std::vector<hpecore::jDot> velocities =
-                        s.flow.multi_area_velocity(s.sae.getSurface(),
-                                                   time, positions, s.cfg.roi);
-                    hpecore::skeleton13_vel allVel{};
-                    for (std::size_t i = 0; i < ids.size(); ++i) {
-                        allVel[ids[i]] = velocities[i];
-                        s.tracker.updateFromVelocity(
-                            static_cast<hpecore::jointName>(ids[i]),
-                            velocities[i], time);
-                    }
-                    s.tracker.setVelocity(allVel);
-                    pose = s.tracker.query();
-                    for (int j = 0; j < 13; ++j) {
-                        if (s.lastDetection[j] < 0 || !upper(j) ||
-                            time - s.lastDetection[j] > s.cfg.timeout)
-                            pose[j] = {0, 0};
-                        else conf[j] = s.confidence[j];
-                    }
-                    ++s.steps;
-                    updated = true;
-                }
-            }
-        }
-        if (updated)
-            publishPose(output, "SKLT", pose, conf, ++sequence, sourceTime);
-        rate.wait();
+    const double time = s.time;
+    if (time <= s.previousFlowTime) return;
+    s.previousFlowTime = time;
+    if (!s.tracker.poseIsInitialised()) {
+        s.flow.prev_update_ts = time;
+        return;
     }
+
+    hpecore::skeleton13 pose = s.tracker.query();
+    std::vector<hpecore::joint> positions;
+    std::vector<int> ids;
+    positions.reserve(joints.size());
+    ids.reserve(joints.size());
+    for (int j : joints) {
+        if (s.lastDetection[j] < 0 || time <= s.lastDetection[j] ||
+            time - s.lastDetection[j] > s.cfg.timeout) continue;
+        positions.push_back(pose[j]);
+        ids.push_back(j);
+    }
+    const std::vector<hpecore::jDot> velocities =
+        s.flow.multi_area_velocity(s.sae.getSurface(), time, positions, s.cfg.roi);
+    hpecore::skeleton13_vel allVel{};
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        allVel[ids[i]] = velocities[i];
+        s.tracker.updateFromVelocity(
+            static_cast<hpecore::jointName>(ids[i]), velocities[i], time);
+    }
+    s.tracker.setVelocity(allVel);
+    pose = s.tracker.query();
+    hpecore::confidence13 conf{};
+    for (int j = 0; j < 13; ++j) {
+        if (s.lastDetection[j] < 0 || !upper(j) ||
+            time - s.lastDetection[j] > s.cfg.timeout)
+            pose[j] = {0, 0};
+        else conf[j] = s.confidence[j];
+    }
+    ++s.steps;
+    publishPose(output, "SKLT", pose, conf, ++s.flowSequence, s.sourceTime);
 }
 
 // Draw the original neural skeleton as red circles and the OF+KF state as
@@ -480,71 +450,49 @@ void drawPose(cv::Mat &image, const hpecore::skeleton13 &pose,
     }
 }
 
-// Visualization is independent of the network and optical-flow frequencies.
-// EDPR-APRIL displays EROS using 9x9 blur + min-max normalization, whereas
-// MoveEnet receives an unnormalized 5x5-blurred 8-bit image.
+// Generate the same EROS visualization as cleanup (5x5 blur, no normalize).
+// Raw MoveEnet detections stay red; flow/Kalman estimates stay green.
 void visualize(Shared &s, yarp::os::BufferedPort<Mono> &erosPort,
                yarp::os::BufferedPort<Rgb> &overlayPort,
                BottlePort &posePort, BottlePort &velocityPort) {
-    Rate rate(s.cfg.fVis);
-    int sequence = 0;
-    while (!stopping) {
-        cv::Mat image;
-        double time = 0, sourceTime = 0;
-        {
-            std::lock_guard<std::mutex> lock(s.surfacesMutex);
-            time = s.time;
-            sourceTime = s.sourceTime;
-            if (time > 0 && (erosPort.getOutputCount() ||
-                             overlayPort.getOutputCount()))
-                s.eros.getSurface().convertTo(image, CV_8U);
+    if (s.time == 0) return;
+    hpecore::skeleton13 pose{};
+    hpecore::skeleton13_vel velocity{};
+    hpecore::confidence13 conf{};
+    if (s.tracker.poseIsInitialised()) {
+        pose = s.tracker.query();
+        velocity = s.tracker.queryVelocity();
+        for (int j = 0; j < 13; ++j) {
+            if (!upper(j) || s.lastDetection[j] < 0 ||
+                s.time - s.lastDetection[j] > s.cfg.timeout) {
+                pose[j] = {0, 0};
+                velocity[j] = {0, 0};
+            } else conf[j] = s.confidence[j];
         }
-        if (time > 0) {
-            hpecore::skeleton13 pose{}, raw{};
-            hpecore::skeleton13_vel velocity{};
-            hpecore::confidence13 conf{}, rawConf{};
-            {
-                std::lock_guard<std::mutex> lock(s.trackerMutex);
-                if (s.tracker.poseIsInitialised()) {
-                    pose = s.tracker.query();
-                    velocity = s.tracker.queryVelocity();
-                    for (int j = 0; j < 13; ++j) {
-                        if (!upper(j) || s.lastDetection[j] < 0 ||
-                            time - s.lastDetection[j] > s.cfg.timeout) {
-                            pose[j] = {0, 0};
-                            velocity[j] = {0, 0};
-                        } else conf[j] = s.confidence[j];
-                    }
-                }
-                if (s.rawTime >= 0 && s.rawTime <= time &&
-                    time - s.rawTime <= s.cfg.timeout) {
-                    raw = s.rawPose;
-                    rawConf = s.rawConf;
-                }
-            }
-            const int id = ++sequence;
-            publishPose(posePort, "SKLT", pose, conf, id, sourceTime);
-            publishPose(velocityPort, "JVEL", velocity, conf, id, sourceTime);
-            if (!image.empty()) {
-                cv::GaussianBlur(image, image, cv::Size(5, 5), 0);
-                // cv::normalize(image, image, 0, 255, cv::NORM_MINMAX);
-                publishImage(erosPort, image, id, sourceTime);
-                if (overlayPort.getOutputCount()) {
-                    cv::Mat bgr;
-                    cv::cvtColor(image, bgr, cv::COLOR_GRAY2BGR);
-                    if (s.cfg.showOFK)
-                        drawPose(bgr, pose, conf, s.cfg, {0, 255, 0}, false);
-                    if (s.cfg.showNet)
-                        drawPose(bgr, raw, rawConf, s.cfg, {0, 0, 255}, true);
-                    cv::Mat rgb;
-                    cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
-                    publishImage(overlayPort, rgb, id, sourceTime);
-                }
-            }
-        }
-        rate.wait();
     }
+    const int id = ++s.imageSequence;
+    publishPose(posePort, "SKLT", pose, conf, id, s.sourceTime);
+    publishPose(velocityPort, "JVEL", velocity, conf, id, s.sourceTime);
+
+    if (!erosPort.getOutputCount() && !overlayPort.getOutputCount()) return;
+    cv::Mat image;
+    s.eros.getSurface().convertTo(image, CV_8U);
+    cv::GaussianBlur(image, image, cv::Size(5, 5), 0);
+    publishImage(erosPort, image, id, s.sourceTime);
+    if (!overlayPort.getOutputCount()) return;
+
+    cv::Mat bgr;
+    cv::cvtColor(image, bgr, cv::COLOR_GRAY2BGR);
+    if (s.cfg.showOFK)
+        drawPose(bgr, pose, conf, s.cfg, {0, 255, 0}, false);
+    if (s.cfg.showNet && s.rawTime >= 0 && s.rawTime <= s.time &&
+        s.time - s.rawTime <= s.cfg.timeout)
+        drawPose(bgr, s.rawPose, s.rawConf, s.cfg, {0, 0, 255}, true);
+    cv::Mat rgb;
+    cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
+    publishImage(overlayPort, rgb, id, s.sourceTime);
 }
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -584,31 +532,46 @@ int main(int argc, char **argv) {
               << "; refractory=" << cfg.refractoryMs << " ms; spatial="
               << cfg.spatialMs << " ms; radius=" << cfg.noiseRadius << "\n";
 
-    // The five workers do not block on each other's YARP writes.
-    std::thread camera(acquire, std::ref(state), std::ref(events));
-    std::thread networkRequest(request, std::ref(state), std::ref(modelImages));
-    std::thread networkReply(receive, std::ref(state), std::ref(modelReplies),
-                             std::ref(rawPoses));
-    std::thread flow(opticalFlow, std::ref(state), std::ref(flowPoses));
-    std::thread display(visualize, std::ref(state), std::ref(erosImages),
-                        std::ref(overlayImages), std::ref(poseImages),
-                        std::ref(velocityImages));
-    Clock::time_point lastReport = Clock::now();
-    while (!stopping) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        if (Clock::now() - lastReport < std::chrono::seconds(5)) continue;
-        lastReport = Clock::now();
-        std::cout << "[stats] raw_events=" << state.rawEvents <<
-            " events_used=" << state.usedEvents <<
-            " events_dropped=" << state.rawEvents - state.usedEvents <<
-            " net_requests=" << state.requests <<
-            " net_replies=" << state.replies <<
-            " net_results=" << state.results <<
-            " flow_steps=" << state.steps << '\n';
+    // The main thread owns EROS, SAE, optical flow and Kalman. A second C++
+    // thread handles BOTH request and reply I/O; Python remains asynchronous.
+    Exchange exchange;
+    std::thread inferenceIO(networkIO, std::ref(exchange), std::cref(cfg),
+                            std::ref(modelImages), std::ref(modelReplies));
+    Rate netRate(cfg.fNet), flowRate(cfg.fFlow), viewRate(cfg.fVis);
+    Clock::time_point nextReport = Clock::now() + std::chrono::seconds(5);
+    double epoch = 0, previousEventTime = 0;
+    while (!stopping && events.isRunning()) {
+        acquire(state, events, epoch, previousEventTime);
+        if (stopping) break;
+        receive(state, exchange, rawPoses);
+
+        // A delayed position correction precedes this cycle's OF propagation.
+        const Clock::time_point now = Clock::now();
+        if (flowRate.due(now)) opticalFlow(state, flowPoses);
+        if (netRate.due(now)) request(state, exchange);
+        if (viewRate.due(now))
+            visualize(state, erosImages, overlayImages, poseImages, velocityImages);
+
+        if (Clock::now() >= nextReport) {
+            std::cout << "[stats] raw_events=" << state.rawEvents
+                      << " events_used=" << state.usedEvents
+                      << " events_dropped=" << state.rawEvents - state.usedEvents
+                      << " net_requests=" << exchange.requests.load()
+                      << " net_replies=" << exchange.replies.load()
+                      << " net_results=" << state.results
+                      << " flow_steps=" << state.steps << '\n';
+            nextReport = Clock::now() + std::chrono::seconds(5);
+        }
+        // Never wait for Python here; poll for completed detections without
+        // disturbing optical-flow deadlines or event acquisition.
+        std::this_thread::sleep_until(std::min({netRate.next, flowRate.next,
+                                                viewRate.next, nextReport,
+                                                Clock::now() + std::chrono::milliseconds(1)}));
     }
+    // Also terminate I/O if the event window ended without a signal.
+    stopping.store(true);
     events.stop();
-    modelReplies.interrupt();
-    camera.join(); networkRequest.join(); networkReply.join();
-    flow.join(); display.join();
-    return state.inferenceTimedOut ? 1 : 0;
+    modelImages.interrupt();
+    inferenceIO.join();
+    return exchange.timedOut ? 1 : 0;
 }
