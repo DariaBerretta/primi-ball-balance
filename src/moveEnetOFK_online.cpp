@@ -79,7 +79,7 @@ struct Config {
     }
 
     bool valid() const {
-        // Reject only values that would break allocation, indexing or timing.
+        // Reject only values that would break allocation, i$RELAY_EXECUTABLEndexing or timing.
         return (camera == "left" || camera == "right") &&
             width > 0 && height > 0 && roi >= 3 && roi < width &&
             roi < height && fNet > 0 && fFlow > 0 && fVis > 0 &&
