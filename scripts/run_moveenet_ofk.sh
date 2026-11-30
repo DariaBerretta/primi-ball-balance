@@ -133,6 +133,7 @@ echo '[INFO] Connecting locally republished events to online pose module'
 yarp connect "$MOVENET_BASE/sklt:o" "$BASE/model/sklt:i" "$LOCAL_CARRIER"
 yarp connect "$BASE/model/img:o" "$MOVENET_BASE/img:i" "$LOCAL_CARRIER"
 yarp connect "$SOURCE" "$BASE/events:i" "$LOCAL_CARRIER"
+# yarp connect "$SOURCE" "$BASE/events:i" tcp
 
 # Launch the overlay window automatically, when a graphical session is available.
 # If the viewer already exists (e.g. opened manually), reuse it and do not own it.
