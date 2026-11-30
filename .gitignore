@@ -13,3 +13,4 @@ config/event_camera_profiles.json
 
 # Local backups
 *.bak
+Notebooks/*.png
