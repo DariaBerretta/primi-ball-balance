@@ -59,7 +59,7 @@ struct Options
     std::string robot;
 
     // Lookup table generated from the recorded joint angles.
-    std::string lookupFile = "/home/icub/robot-code/primi-ball-balance/lookupTableV3.txt";
+    std::string lookupFile = "/home/icub/robot-code/primi-ball-balance/data/lookupTableV3.txt";
 
     /*
      * Duration of one COMPLETE oscillation:
