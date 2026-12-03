@@ -2,25 +2,35 @@
 set -euo pipefail
 
 usage() {
-    printf 'Usage: %s [--bma400] [TOUCH_LAUNCHER]\n' "${0##*/}"
+    printf 'Usage: %s [--bma400] [--bma400-filtered] [TOUCH_LAUNCHER]\n' "${0##*/}"
+    printf '  --bma400-filtered  Record raw BMA400 data and an additional vertical-acceleration log.\n'
 }
 
 with_bma400=false
-case "${1:-}" in
-    -h|--help) usage; exit 0 ;;
-    --bma400) with_bma400=true; shift ;;
-esac
-if (( $# > 1 )) || [[ "${1:-}" == -* ]]; then
+with_bma400_filtered=false
+while (( $# )); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --bma400) with_bma400=true ;;
+        --bma400-filtered) with_bma400=true; with_bma400_filtered=true ;;
+        --) shift; break ;;
+        -*) usage >&2; exit 2 ;;
+        *) break ;;
+    esac
+    shift
+done
+if (( $# > 1 )); then
     usage >&2
     exit 2
 fi
 
-# Select producer ports; keep the two recording streams independent.
+# Select producer ports and record each stream independently.
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 touch_launcher="${1:-$PROJECT_DIR/run_touch.sh}"
 touch_source="${RIGHT_COMPENSATED_SOURCE:-/icub/skin/right_hand_comp}"
-sources=("$touch_source")
-stream_names=(touch)
+spike_source="${RIGHT_SPIKE_OUTPUT:-/primi-ball-balance/skin/right_hand/spikes:o}"
+sources=("$touch_source" "$spike_source")
+stream_names=(touch touch_spikes)
 if "$with_bma400"; then
     if [[ -z "${BMA400_YARP_PORT:-}" ]]; then
         BMA400_YARP_PORT="$(
@@ -30,6 +40,11 @@ if "$with_bma400"; then
     fi
     sources+=("$BMA400_YARP_PORT")
     stream_names+=(bma400)
+fi
+if "$with_bma400_filtered"; then
+    filtered_port="${BMA400_YARP_PORT%:o}/filtered:o"
+    sources+=("$filtered_port")
+    stream_names+=(bma400_filtered)
 fi
 
 for command in yarp yarpdatadumper timeout; do
@@ -102,17 +117,38 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Start only missing producers. Existing acquisition processes are not owned
-# by this recording session and must not be stopped by its cleanup trap.
-if ! port_exists "$touch_source"; then
+if ! port_exists "$touch_source" || ! port_exists "$spike_source"; then
     bash "$touch_launcher" &
-    launcher_pids+=("$!")
-    wait_for_port "$touch_source" "$!" 75
+    touch_pid=$!
+    launcher_pids+=("$touch_pid")
+    wait_for_port "$touch_source" "$touch_pid" 75
+    wait_for_port "$spike_source" "$touch_pid" 15 || {
+        printf 'The touch reader must publish spikes on %s. Check the reader build and RIGHT_SPIKE_OUTPUT.\n' "$spike_source" >&2
+        exit 1
+    }
 fi
-if "$with_bma400" && ! port_exists "${sources[1]}"; then
-    bash "$PROJECT_DIR/run_bma400.sh" --yarp-port "${sources[1]}" &
-    launcher_pids+=("$!")
-    wait_for_port "${sources[1]}" "$!" 20
+
+if "$with_bma400"; then
+    if port_exists "$BMA400_YARP_PORT"; then
+        if "$with_bma400_filtered" && ! port_exists "$filtered_port"; then
+            printf 'The running BMA400 reader has no filtered port at %s.\n' "$filtered_port" >&2
+            printf 'Stop that reader and rerun, or restart it with --filtered-yarp-port %s.\n' \
+                "$filtered_port" >&2
+            exit 1
+        fi
+    else
+        reader_args=(--yarp-port "$BMA400_YARP_PORT")
+        if "$with_bma400_filtered"; then
+            reader_args+=(--filtered-yarp-port "$filtered_port")
+        fi
+        bash "$PROJECT_DIR/run_bma400.sh" "${reader_args[@]}" &
+        bma400_pid=$!
+        launcher_pids+=("$bma400_pid")
+        wait_for_port "$BMA400_YARP_PORT" "$bma400_pid" 20
+        if "$with_bma400_filtered"; then
+            wait_for_port "$filtered_port" "$bma400_pid" 20
+        fi
+    fi
 fi
 
 while read -r -p "Type yes to start recording: " answer; do
@@ -131,7 +167,7 @@ echo "Session directory: $session"
 for i in "${!sources[@]}"; do
     port="/primi-ball-balance/record/${HOSTNAME:-localhost}/${session##*/}/${stream_names[i]}"
     dumper_ports+=("$port")
-    # Both dumpers timestamp reception using the recording PC's system clock.
+    # All dumpers timestamp reception using the recording PC's system clock.
     env -u YARP_CLOCK yarpdatadumper --name "$port" --type bottle \
         --dir "${stream_names[i]}" --txTime --rxTime &
     dumper_pids+=("$!")
@@ -157,7 +193,9 @@ done
 result=0
 stop_dumpers || result=1
 for stream in "${stream_names[@]}"; do
-    if [[ ! -s "$stream/data.log" ]]; then
+    if [[ "$stream" == touch_spikes && -f "$stream/data.log" && ! -s "$stream/data.log" ]]; then
+        echo "No spike batches received during this recording."
+    elif [[ ! -s "$stream/data.log" ]]; then
         printf 'No samples saved for %s.\n' "$stream" >&2
         result=1
     fi
