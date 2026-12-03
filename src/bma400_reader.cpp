@@ -9,6 +9,8 @@
 // The YARP Stamp envelope contains an incremental sequence number and the
 // PC reception timestamp. Both clocks are retained but NOT synchronized.
 
+#include "../include/bma400_gravityfilter.h"
+
 #include <yarp/os/Bottle.h>
 #include <yarp/os/BufferedPort.h>
 #include <yarp/os/Network.h>
@@ -43,6 +45,7 @@ struct Config {
     std::string serialPort = "/dev/ttyACM0";
     int baud = 115200;
     std::string yarpPort = "/primi-ball-balance/imu/bma400:o";
+    std::string filteredYarpPort;
     std::string csvPath;
     double timeoutSeconds = 1.0;
     double maxSilenceSeconds = 10.0;
@@ -85,7 +88,7 @@ Config parseConfig(int argc, char* argv[]) {
         const std::string arg(argv[i]);
         if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: bma400_reader [--port DEVICE] [--baud RATE] "
-                         "[--yarp-port NAME] [--csv PATH] "
+                         "[--yarp-port NAME] [--filtered-yarp-port NAME] [--csv PATH] "
                          "[--timeout SECONDS] [--max-silence SECONDS]\n";
             std::exit(0);
         }
@@ -96,6 +99,12 @@ Config parseConfig(int argc, char* argv[]) {
         if (arg == "--port") cfg.serialPort = value;
         else if (arg == "--baud") cfg.baud = parsePositiveInt(value, "baud");
         else if (arg == "--yarp-port") cfg.yarpPort = value;
+        else if (arg == "--filtered-yarp-port") {
+            if (value.empty() || value.front() != '/') {
+                throw std::runtime_error("Invalid filtered YARP output port");
+            }
+            cfg.filteredYarpPort = value;
+        }
         else if (arg == "--csv") cfg.csvPath = value;
         else if (arg == "--timeout") cfg.timeoutSeconds = parsePositiveDouble(value, "timeout");
         else if (arg == "--max-silence") cfg.maxSilenceSeconds = parsePositiveDouble(value, "max silence");
@@ -103,6 +112,9 @@ Config parseConfig(int argc, char* argv[]) {
     }
     if (cfg.serialPort.empty() || cfg.yarpPort.empty() || cfg.yarpPort[0] != '/') {
         throw std::runtime_error("Invalid serial device or YARP output port");
+    }
+    if (cfg.filteredYarpPort == cfg.yarpPort) {
+        throw std::runtime_error("Raw and filtered YARP output ports must be different");
     }
     return cfg;
 }
@@ -209,17 +221,8 @@ double unixNowSeconds() {
     return std::chrono::duration<double>(now).count();
 }
 
-void publish(yarp::os::BufferedPort<yarp::os::Bottle>& port,
-             const Sample& sample, double pcReceiveUnixSeconds,
-             std::uint64_t sequence) {
-    yarp::os::Bottle& bottle = port.prepare();
-    bottle.clear();
-    bottle.addFloat64(static_cast<double>(sample.featherUs));
-    bottle.addFloat64(sample.ax);
-    bottle.addFloat64(sample.ay);
-    bottle.addFloat64(sample.az);
-    bottle.addFloat64(pcReceiveUnixSeconds);
-
+void sendStamped(yarp::os::BufferedPort<yarp::os::Bottle>& port,
+                 double pcReceiveUnixSeconds, std::uint64_t sequence) {
     // The envelope is in the PC Unix-time domain, not the Feather clock.
     // As with the Python version, this is a receipt timestamp, not a
     // hardware-acquisition timestamp. Synchronization is a later step.
@@ -227,6 +230,33 @@ void publish(yarp::os::BufferedPort<yarp::os::Bottle>& port,
                           pcReceiveUnixSeconds);
     port.setEnvelope(stamp);
     port.write();
+}
+
+void publish(yarp::os::BufferedPort<yarp::os::Bottle>& port,
+             const Sample& sample, double pcReceiveUnixSeconds, std::uint64_t sequence) {
+    yarp::os::Bottle& bottle = port.prepare();
+    bottle.clear();
+    bottle.addFloat64(static_cast<double>(sample.featherUs));
+    bottle.addFloat64(sample.ax);
+    bottle.addFloat64(sample.ay);
+    bottle.addFloat64(sample.az);
+    bottle.addFloat64(pcReceiveUnixSeconds);
+    sendStamped(port, pcReceiveUnixSeconds, sequence);
+}
+
+void publishFiltered(yarp::os::BufferedPort<yarp::os::Bottle>& port, const Sample& sample,
+                     const Bma400GravityFilter::Estimate& estimate,
+                     double pcReceiveUnixSeconds, std::uint64_t sequence) {
+    yarp::os::Bottle& bottle = port.prepare();
+    bottle.clear();
+    bottle.addFloat64(static_cast<double>(sample.featherUs));
+    bottle.addFloat64(estimate.gravityX);
+    bottle.addFloat64(estimate.gravityY);
+    bottle.addFloat64(estimate.gravityZ);
+    bottle.addFloat64(estimate.verticalSpecificForce);
+    bottle.addFloat64(estimate.verticalLinearAcceleration);
+    bottle.addFloat64(pcReceiveUnixSeconds);
+    sendStamped(port, pcReceiveUnixSeconds, sequence);
 }
 
 int run(const Config& cfg) {
@@ -241,6 +271,9 @@ int run(const Config& cfg) {
         throw std::runtime_error("Cannot open YARP port: " + cfg.yarpPort);
     }
 
+    const bool filterEnabled = !cfg.filteredYarpPort.empty();
+    yarp::os::BufferedPort<yarp::os::Bottle> filteredOutput;
+    Bma400GravityFilter gravityFilter;
     SerialDevice serial(cfg.serialPort, cfg.baud);
 
     std::ofstream csv;
@@ -254,6 +287,13 @@ int run(const Config& cfg) {
         std::cout << "CSV recording: " << cfg.csvPath << '\n';
     } else {
         std::cout << "CSV recording: disabled\n";
+    }
+
+    if (filterEnabled) {
+        if (!filteredOutput.open(cfg.filteredYarpPort)) {
+            throw std::runtime_error("Cannot open filtered YARP port: " + cfg.filteredYarpPort);
+        }
+        std::cout << "Filtered YARP output: " << cfg.filteredYarpPort << '\n';
     }
 
     std::cout << "USB source: " << cfg.serialPort << '\n'
@@ -290,6 +330,11 @@ int run(const Config& cfg) {
                         Sample sample {};
                         if (parseSample(pending, sample)) {
                             publish(output, sample, receptionTime, published);
+                            Bma400GravityFilter::Estimate estimate {};
+                            if (filterEnabled &&
+                                gravityFilter.update(sample.featherUs, sample.ax, sample.ay, sample.az, estimate)) {
+                                publishFiltered(filteredOutput, sample, estimate, receptionTime, published);
+                            }
                             if (csv.is_open()) {
                                 csv << sample.featherUs << ',' << sample.ax << ','
                                     << sample.ay << ',' << sample.az << ','
@@ -332,6 +377,7 @@ int run(const Config& cfg) {
     }
     if (csv.is_open()) csv.flush();
     std::cout << "Stopped. Published " << published << " samples." << std::endl;
+    if (filterEnabled) filteredOutput.close();
     output.close();
     return 0;
 }

@@ -38,7 +38,7 @@ trap 'exit 143' TERM
 port_exists() { timeout 2 yarp exists "$1" >/dev/null 2>&1; }
 start_producer() {
     echo "[INFO] Starting $1..."
-    PRIMI_SENSOR_GROUP=1 setsid bash "$2" </dev/null &
+    PRIMI_SENSOR_GROUP=1 setsid bash "$2" "${@:3}" </dev/null &
     owned_pids+=("$!"); owned_names+=("$1")
 }
 wait_for_data() {
@@ -60,16 +60,38 @@ wait_for_data() {
 # Reuse existing producers; never stop a process owned by another terminal.
 if ! port_exists "$event_source"; then start_producer 'event cameras' "$ROOT/run_event_cameras.sh"; fi
 wait_for_data events "$event_source" 100
-if ! port_exists "$BMA400_YARP_PORT"; then start_producer BMA400 "$ROOT/run_bma400.sh"; fi
+filtered_port="${BMA400_FILTERED_YARP_PORT:-}"
+imu_args=()
+if [[ -n "$filtered_port" ]]; then
+    if [[ "$filtered_port" != /* || "$filtered_port" == "$BMA400_YARP_PORT" ]]; then
+        echo '[ERROR] Filtered IMU port must be a distinct absolute YARP port name.' >&2
+        exit 1
+    fi
+    imu_args+=(--filtered-yarp-port "$filtered_port")
+fi
+if ! port_exists "$BMA400_YARP_PORT"; then
+    start_producer BMA400 "$ROOT/run_bma400.sh" "${imu_args[@]}"
+elif [[ -n "$filtered_port" ]] && ! port_exists "$filtered_port"; then
+    echo '[ERROR] IMU already running without the requested filtered port. Stop it and restart with filtering enabled.' >&2
+    exit 1
+fi
 wait_for_data BMA400 "$BMA400_YARP_PORT" 25
+if [[ -n "$filtered_port" ]]; then
+    wait_for_data BMA400_filtered "$filtered_port" 25
+fi
 if ! port_exists "$movenet" && ! port_exists "$ofk"; then start_producer HPE "$ROOT/scripts/run_moveenet_ofk.sh"; fi
 wait_for_data MoveEnet "$movenet" 100
 wait_for_data OFK "$ofk" 30
 echo '[INFO] All streams ready.'
+streams=(imu "$BMA400_YARP_PORT")
+# Keep both IMU streams: match samples offline by source timestamp, not row index.
+if [[ -n "$filtered_port" ]]; then
+    streams+=(imu_filtered "$filtered_port")
+fi
+streams+=(movenet "$movenet" ofk "$ofk")
 # Preserve terminal input for the background recorder; parent owns shutdown.
 exec 3<&0
-bash "$ROOT/scripts/record_streams.sh" imu_hpe \
-    imu "$BMA400_YARP_PORT" movenet "$movenet" ofk "$ofk" <&3 &
+bash "$ROOT/scripts/record_streams.sh" imu_hpe "${streams[@]}" <&3 &
 recorder_pid=$!
 wait "$recorder_pid"
 recorder_pid=""
