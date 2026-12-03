@@ -33,6 +33,13 @@ target_link_libraries(rgb_processor PRIVATE ball_detection YARP::YARP_os YARP::Y
 add_executable(bma400_reader src/bma400_reader.cpp)
 target_link_libraries(bma400_reader PRIVATE YARP::YARP_os YARP::YARP_init)
 
+add_executable(bma400_gui src/bma400_gui.cpp)
+add_dependencies(bma400_gui bma400_reader)
+target_compile_definitions(bma400_gui PRIVATE
+    BMA400_LAUNCHER="${CMAKE_CURRENT_SOURCE_DIR}/run_bma400.sh")
+target_link_libraries(bma400_gui PRIVATE
+    Qt${QT_VERSION_MAJOR}::Widgets YARP::YARP_os YARP::YARP_init Threads::Threads)
+
 # Standalone right-arm trajectory playback (never auto-started).
 add_executable(Robot_control src/Robot_control.cpp)
 target_link_libraries(Robot_control PRIVATE YARP::YARP_os YARP::YARP_sig YARP::YARP_init YARP::YARP_dev Threads::Threads)
