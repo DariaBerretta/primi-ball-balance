@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Record any number of numerical YARP Bottle streams.
+# Record YARP Bottle streams, including Bottle-compatible event packets.
 set -Eeuo pipefail
 usage() { echo "Usage: $0 SESSION_NAME STREAM_NAME SOURCE_PORT [STREAM_NAME SOURCE_PORT ...]"; }
 if [[ ${1:-} == --help ]]; then usage; exit 0; fi

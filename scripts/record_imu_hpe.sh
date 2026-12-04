@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start existing producers in order, then record numerical outputs.
+# Start existing producers, then record event packets and numerical outputs.
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -89,6 +89,9 @@ if [[ -n "$filtered_port" ]]; then
     streams+=(imu_filtered "$filtered_port")
 fi
 streams+=(movenet "$movenet" ofk "$ofk")
+# Record the same unfiltered relay stream used by HPE. Event packets are
+# Bottle-compatible, so the existing YARP dumper preserves their packet format.
+streams+=(events "$event_source")
 # Preserve terminal input for the background recorder; parent owns shutdown.
 exec 3<&0
 bash "$ROOT/scripts/record_streams.sh" imu_hpe "${streams[@]}" <&3 &
