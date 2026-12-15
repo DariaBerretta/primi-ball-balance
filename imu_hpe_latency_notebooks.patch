@@ -1,0 +1,1308 @@
+diff --git a/Notebooks/imu_filter_validation.ipynb b/Notebooks/imu_filter_validation.ipynb
+new file mode 100644
+index 0000000..53d7d48
+--- /dev/null
++++ b/Notebooks/imu_filter_validation.ipynb
+@@ -0,0 +1,218 @@
++{
++ "cells": [
++  {
++   "cell_type": "markdown",
++   "id": "6518a971",
++   "metadata": {},
++   "source": [
++    "# BMA400 | Gravity filter timing and internal consistency\n",
++    "\n",
++    "**Goal.** Check the raw/filtered correspondence and numerical correctness of the published filter output, and quantify delivery differences. This is not a ground-truth orientation or acceleration validation: an accelerometer without a gyro cannot distinguish arbitrary tilt from linear acceleration."
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "241a04b0",
++   "metadata": {},
++   "source": [
++    "## Setup and data\n",
++    "\n",
++    "Set `SESSION` to the extracted folder, ZIP or TAR archive. The five existing streams are read without changing their logs. Times in cross-stream plots share one recorder origin; the Feather hardware clock is used for IMU integration. Left wrist = joint 8, following the original notebooks. The source definitions are from `src/bma400_reader.cpp`, `include/bma400_gravityfilter.h`, `src/event_camera_relay.cpp`, `src/moveEnetOFK_online.cpp` and `scripts/record_streams.sh` (branch `cleanup`)."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "c75119ea",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "from pathlib import Path\n",
++    "import sys\n",
++    "# Permit launching the notebook from Notebooks/ or the repository root.\n",
++    "sys.path.insert(0, str(Path('Notebooks').resolve()))\n",
++    "import numpy as np\n",
++    "import pandas as pd\n",
++    "import matplotlib.pyplot as plt\n",
++    "from IPython.display import display\n",
++    "from imu_hpe_analysis import (G, LABELS, COLORS, STREAMS, find_session, read_session,\n",
++    "    imu_pairs, event_pairs, wrist_position, stats, require_increasing, feather_time,\n",
++    "    causal_derivatives, interp_valid, lag_curve, integrate_vertical, age_curve)\n",
++    "plt.rcParams.update({'figure.dpi': 110, 'font.size': 11, 'axes.grid': True,\n",
++    "                     'grid.alpha': .22, 'axes.spines.top': False, 'axes.spines.right': False})\n",
++    "SESSION = 'imu_hpe_20261204_110745_QkKyiB'\n",
++    "WRIST = 8\n",
++    "session = find_session(SESSION)\n",
++    "rows = read_session(session)\n",
++    "t0 = min(r[0, 2] for r in rows.values())\n",
++    "rx = {s: r[:, 2]-t0 for s, r in rows.items()}\n",
++    "tx = {s: r[:, 1]-t0 for s, r in rows.items()}\n",
++    "for s in STREAMS:\n",
++    "    require_increasing(rx[s], s + ' RX')\n",
++    "print('Recording:', session.name)"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "1ca9a7ba",
++   "metadata": {},
++   "source": [
++    "## 1. Exact IMU association\n",
++    "**What:** join the two logs by the original Feather microsecond timestamp (column 3, zero-based). **Data:** raw and filtered source keys, not row positions. **Why:** asynchronous recorders may start or stop at different instants; exact pairing prevents false differences. Count unmatched samples and verify that the PC source stamps and sequence IDs agree for matched records."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "46752c54",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "ir, jf = imu_pairs(rows)\n",
++    "r, f = rows['imu'][ir], rows['imu_filtered'][jf]\n",
++    "if not len(r): raise ValueError('No exact Feather timestamp matches')\n",
++    "display(pd.DataFrame([{'Raw rows':len(rows['imu']), 'Filtered rows':len(rows['imu_filtered']),\n",
++    " 'Matched':len(r), 'Raw only':len(rows['imu'])-len(r), 'Filtered only':len(rows['imu_filtered'])-len(f),\n",
++    " 'Different sequence IDs':int((r[:,0]!=f[:,0]).sum()), 'Different PC stamps':int((r[:,7]!=f[:,9]).sum())}]))\n",
++    "t = r[:,2]-t0"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "c42ee247",
++   "metadata": {},
++   "source": [
++    "## 2. Verify published filter equations\n",
++    "**What:** check that the estimated up vector has magnitude $g$, that $f_v=\\mathbf f\\cdot\\hat{\\mathbf u}$, and that $a_v=f_v-g$. **Data:** raw XYZ (columns 4–6), estimated up-vector components (filtered columns 4–6), $f_v$ (7) and $a_v$ (8). **Why:** small residuals confirm the logged values implement these equations on the same input samples; they do not prove that the estimated up direction is physically correct. Units are m/s²."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "e8987543",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "raw = r[:,4:7]; up = f[:,4:7]/G\n",
++    "mag = np.linalg.norm(raw,axis=1); fv = f[:,7]; av = f[:,8]\n",
++    "projection = np.einsum('ij,ij->i',raw,up)\n",
++    "residuals = {'Gravity norm minus g':np.linalg.norm(f[:,4:7],axis=1)-G,\n",
++    "             'Reconstructed minus logged projection':projection-fv,\n",
++    "             'Reconstructed minus logged linear acceleration':fv-G-av}\n",
++    "display(pd.DataFrame([{'Check':k,'Max absolute (m/s²)':np.max(np.abs(v)),\n",
++    " 'RMS (m/s²)':np.sqrt(np.mean(v*v))} for k,v in residuals.items()]))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "9752571f",
++   "metadata": {},
++   "source": [
++    "### Estimated gravity direction versus raw specific force\n",
++    "**What:** plot raw X/Y/Z alongside estimated upward gravity-reference components. **Data:** exact matched samples. **Why:** differences indicate dynamic motion and/or orientation estimation error. Slowly changing estimated components do not by themselves establish accuracy or filter latency."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "8b2dc35e",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "fig,axes=plt.subplots(3,1,figsize=(11,7),sharex=True,constrained_layout=True)\n",
++    "for j,ax in enumerate(axes):\n",
++    "    ax.plot(t,raw[:,j],label='Raw specific force',color=COLORS['imu'])\n",
++    "    ax.plot(t,f[:,4+j],label='Estimated up × g',color=COLORS['imu_filtered'],ls='--')\n",
++    "    ax.set(ylabel='m/s²',title='XYZ'[j]); ax.legend()\n",
++    "axes[-1].set_xlabel('Recorder elapsed time (s)'); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "b7f62043",
++   "metadata": {},
++   "source": [
++    "### Vertical and perpendicular components\n",
++    "**What:** compare magnitude $M=\\|\\mathbf f\\|$, projection $f_v$, compensated $a_v=f_v-g$, and perpendicular component $\\|\\mathbf f-(\\mathbf f\\cdot\\hat{\\mathbf u})\\hat{\\mathbf u}\\|$. Also calculate the angle between the raw vector and estimated up. **Data:** paired XYZ and filtered up direction. **Why:** $|f_v|\\le M$ and equality alone does not validate orientation. Perpendicular acceleration is only horizontal if the estimated up direction is correct. The angle is not an orientation error against ground truth."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "3305bbc7",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "perp=np.linalg.norm(raw-projection[:,None]*up,axis=1)\n",
++    "angle=np.degrees(np.arccos(np.clip(np.divide(projection,mag,out=np.full_like(mag,np.nan),where=mag>0),-1,1)))\n",
++    "fig,axes=plt.subplots(3,1,figsize=(11,8),sharex=True,constrained_layout=True)\n",
++    "axes[0].plot(t,mag,label='Magnitude'); axes[0].plot(t,fv,label='Vertical specific force'); axes[0].axhline(G,ls=':',color='gray',label='g')\n",
++    "axes[1].plot(t,av,label='Vertical linear acceleration'); axes[1].plot(t,perp,label='Perpendicular magnitude'); axes[1].axhline(0,color='gray',ls=':')\n",
++    "axes[2].plot(t,angle,label='Angle to estimated up'); axes[2].set_ylabel('Degrees')\n",
++    "for ax in axes[:2]: ax.set_ylabel('m/s²')\n",
++    "for ax in axes: ax.legend()\n",
++    "axes[-1].set_xlabel('Recorder elapsed time (s)'); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "5c1777d4",
++   "metadata": {},
++   "source": [
++    "## 3. Filtered-minus-raw arrival delay\n",
++    "**What:** $1000(t_{rx,filtered}-t_{rx,raw})$ for each exact source match. **Data:** paired recorder timestamps; both use the same PC recorder clock. **Why:** quantifies the relative arrival overhead, which includes scheduling and separate YARP delivery, not isolated filter compute time. Negative differences are allowed. The distribution is reported in milliseconds."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "b72b29fe",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "delay=1000*(f[:,2]-r[:,2])\n",
++    "display(pd.DataFrame([{'Measurement':'Filtered minus raw RX',**stats(delay),\n",
++    "                      'Negative (%)':100*np.mean(delay<0)}]).round(4))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "b85f02c0",
++   "metadata": {},
++   "source": [
++    "### Arrival delay over time\n",
++    "**What:** paired arrival difference for each source sample. **Data:** same delay as the table. **Why:** shows variation and occasional outliers hidden by the median; zero is equal arrival time, not evidence that the filter took zero computation time."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "27406c4e",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "fig,ax=plt.subplots(figsize=(11,4),constrained_layout=True)\n",
++    "ax.plot(t,delay,'.',ms=3,color=COLORS['imu_filtered']); ax.axhline(0,color='gray',ls='--')\n",
++    "ax.set(xlabel='Recorder elapsed time (s)',ylabel='Filtered − raw RX (ms)'); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "c3768dae",
++   "metadata": {},
++   "source": [
++    "## Interpretation and next test\n",
++    "The numerical checks test implementation consistency. To estimate physical filter response, record controlled tilt changes without translation and stationary intervals; compare to an external orientation reference if possible. Do not equate magnitude/vertical projection phase differences with delay. A translational motion can influence the estimated direction, and a negative acceleration mean alone does not establish a bias unless boundary velocities are known."
++   ]
++  }
++ ],
++ "metadata": {
++  "kernelspec": {
++   "display_name": "Python 3",
++   "language": "python",
++   "name": "python3"
++  }
++ },
++ "nbformat": 4,
++ "nbformat_minor": 5
++}
+diff --git a/Notebooks/imu_hpe_analysis.py b/Notebooks/imu_hpe_analysis.py
+new file mode 100644
+index 0000000..ac5def9
+--- /dev/null
++++ b/Notebooks/imu_hpe_analysis.py
+@@ -0,0 +1,224 @@
++"""Shared, offline readers and timing/kinematics helpers for PRIMI recordings."""
++from pathlib import Path
++import io
++import re
++import tarfile
++import zipfile
++
++import numpy as np
++import pandas as pd
++from scipy.integrate import cumulative_trapezoid
++
++G = 9.80665
++STREAMS = ('imu', 'imu_filtered', 'events', 'movenet', 'ofk')
++LABELS = {'imu': 'IMU raw', 'imu_filtered': 'IMU filtered', 'events': 'Events',
++          'movenet': 'MoveEnet', 'ofk': 'OF+KF'}
++COLORS = {'imu': '#0072B2', 'imu_filtered': '#009E73', 'events': '#777777',
++          'movenet': '#D55E00', 'ofk': '#7B3294'}
++# The AE payload is a YARP-escaped binary string, not a list of numeric events.
++# Parse only packet headers: sequence, envelope time, recorder time, duration (us).
++AE_HEADER = re.compile(rb'^(\d+)\s+(\d+\.\d+)\s+(\d+\.\d+)\s+AE\s+(\d+)\s+"')
++
++
++def find_session(name):
++    """Resolve an extracted recording or archive from repo root or Notebooks/."""
++    path = Path(name).expanduser()
++    for base in (path, Path('data') / path, Path('../data') / path):
++        for candidate in (base, Path(str(base)+'.zip'), Path(str(base)+'.tar.gz')):
++            if candidate.exists():
++                return candidate.resolve()
++    raise FileNotFoundError(f'Cannot find {name}; set SESSION to the recording directory or archive.')
++
++
++def read_session(session):
++    """Read the five existing streams. No YARP runtime or velocity port is needed."""
++    session = Path(session)
++    def read_logs(read):
++        rows = {}
++        for stream in STREAMS:
++            with read(stream) as f:
++                if stream == 'events':
++                    # YARP escapes embedded newlines; validate every record instead of
++                    # decoding the binary string as UTF-8 or silently skipping bad rows.
++                    headers = []
++                    for i, line in enumerate(f, 1):
++                        match = AE_HEADER.match(line)
++                        if not match or not line.rstrip(b'\r\n').endswith(b'"'):
++                            raise ValueError(f'Unsupported AE packet format at line {i}')
++                        headers.append(tuple(map(float, match.groups())))
++                    data = np.asarray(headers, dtype=float)
++                else:
++                    raw = f.read().decode('ascii')
++                    if stream in ('movenet', 'ofk'):
++                        raw = raw.replace('SKLT', '').replace('(', '').replace(')', '')
++                    data = np.loadtxt(io.StringIO(raw), ndmin=2)
++                expected = {'imu': 8, 'imu_filtered': 10, 'events': 4,
++                            'movenet': 42, 'ofk': 42}[stream]
++                if data.ndim != 2 or data.shape[1] != expected or len(data) < 2:
++                    raise ValueError(f'{stream}: expected at least two rows and {expected} columns')
++                if not np.isfinite(data[:, :3]).all():
++                    raise ValueError(f'{stream}: invalid header timestamps')
++                rows[stream] = data
++        return rows
++    if session.is_dir():
++        return read_logs(lambda s: (session / s / 'data.log').open('rb'))
++    def member(names, stream):
++        matches = [n for n in names if n.lstrip('./') == f'{stream}/data.log'
++                   or n.endswith(f'/{stream}/data.log')]
++        if len(matches) != 1:
++            raise ValueError(f'Expected exactly one {stream}/data.log, got {len(matches)}')
++        return matches[0]
++    if zipfile.is_zipfile(session):
++        with zipfile.ZipFile(session) as z:
++            return read_logs(lambda s: z.open(member(z.namelist(), s)))
++    with tarfile.open(session) as z:
++        names = z.getnames()
++        return read_logs(lambda s: z.extractfile(member(names, s)))
++
++
++def exact_pairs(a, b):
++    """Match unique source IDs exactly; refuse ambiguous duplicate keys."""
++    if not np.isfinite(a).all() or not np.isfinite(b).all():
++        raise ValueError('Nonfinite source key')
++    if len(np.unique(a)) != len(a) or len(np.unique(b)) != len(b):
++        raise ValueError('Duplicate source keys: split sessions or inspect clocks before matching')
++    _, ia, ib = np.intersect1d(a, b, return_indices=True)
++    return ia, ib
++
++
++def imu_pairs(rows):
++    # Feather acquisition timestamp, not row index or YARP reception timestamp.
++    return exact_pairs(rows['imu'][:, 3], rows['imu_filtered'][:, 3])
++
++
++def event_pairs(events, hpe):
++    # Both logs serialize envelope timestamps to six decimal places. Match only
++    # unique exact times; never pretend the nearest packet is the source packet.
++    key = np.rint(events[:, 1] * 1e6).astype(np.int64)
++    query = np.rint(hpe[:, 1] * 1e6).astype(np.int64)
++    unique, first, counts = np.unique(key, return_index=True, return_counts=True)
++    lookup = dict(zip(unique[counts == 1], first[counts == 1]))
++    ih = np.array([i for i, k in enumerate(query) if k in lookup], dtype=int)
++    ie = np.array([lookup[query[i]] for i in ih], dtype=int)
++    return ie, ih
++
++
++def wrist_position(data, wrist=8):
++    """Return upward image coordinate (pixels); zero confidence is missing."""
++    y = -data[:, 3:29].reshape(-1, 13, 2)[:, wrist, 1].copy()
++    confidence = data[:, 29 + wrist]
++    y[(confidence <= 0) | ~np.isfinite(confidence)] = np.nan
++    return y
++
++
++def stats(values):
++    a = np.asarray(values, dtype=float)
++    a = a[np.isfinite(a)]
++    if not len(a):
++        return dict(N=0, mean=np.nan, median=np.nan, p95=np.nan, p99=np.nan, std=np.nan)
++    return dict(N=len(a), mean=a.mean(), median=np.median(a), p95=np.percentile(a, 95),
++                p99=np.percentile(a, 99), std=a.std())
++
++
++def require_increasing(t, name):
++    if np.any(~np.isfinite(t)) or np.any(np.diff(t) <= 0):
++        raise ValueError(f'{name}: timestamps must be strictly increasing')
++
++
++def feather_time(data):
++    # Unsigned 32-bit microsecond clock. Unwrap normal rollover, reject reversals.
++    us = data[:, 3].astype(np.int64)
++    delta = np.diff(us)
++    delta = np.where(delta < -(2**31), delta + 2**32, delta)
++    if np.any(delta <= 0) or np.any(delta >= 2**31):
++        raise ValueError('Feather timestamps contain duplicates or a clock reset')
++    return np.r_[0., np.cumsum(delta * 1e-6)]
++
++
++def causal_derivatives(t, y, window=0.6, degree=2):
++    """Trailing local polynomial, evaluated at newest source sample, not centered."""
++    require_increasing(t, 'HPE source')
++    v = np.full(len(t), np.nan)
++    a = np.full(len(t), np.nan)
++    gap = 3 * np.median(np.diff(t))
++    for i, end in enumerate(t):
++        start = np.searchsorted(t, end-window, side='left')
++        tt, yy = t[start:i+1], y[start:i+1]
++        # Do not bridge invalid detections, large gaps or insufficient support.
++        if len(tt) < max(4, degree+1) or tt[-1]-tt[0] < .65*window:
++            continue
++        if np.any(~np.isfinite(yy)) or np.any(np.diff(tt) > gap):
++            continue
++        coeff = np.polynomial.polynomial.polyfit(tt-end, yy, degree)
++        v[i], a[i] = coeff[1], 2*coeff[2]
++    return v, a
++
++
++def interp_valid(t, y, grid):
++    """Offline interpolation only between adjacent valid observations, no extrapolation."""
++    require_increasing(t, 'interpolation time')
++    j = np.searchsorted(t, grid, side='right') - 1
++    j = np.clip(j, 0, len(t)-2)
++    gap = 3 * np.median(np.diff(t))
++    ok = ((grid >= t[j]) & (grid <= t[j+1]) & (t[j+1]-t[j] <= gap)
++          & np.isfinite(y[j]) & np.isfinite(y[j+1]))
++    out = np.full(len(grid), np.nan)
++    out[ok] = y[j[ok]] + (y[j[ok]+1]-y[j[ok]]) * (grid[ok]-t[j[ok]]) / (t[j[ok]+1]-t[j[ok]])
++    return out
++
++
++def lag_curve(t_ref, ref, t_test, test, grid_step=.02, max_lag=.6):
++    """Positive lag means test follows reference. Use identical valid times for all lags."""
++    shifts = np.arange(-round(max_lag/grid_step), round(max_lag/grid_step)+1)*grid_step
++    lo = max(t_ref[0], t_test[0]+max_lag)
++    hi = min(t_ref[-1], t_test[-1]-max_lag)
++    grid = np.arange(lo, hi, grid_step)
++    x = interp_valid(t_ref, ref, grid)
++    ys = np.array([interp_valid(t_test, test, grid+d) for d in shifts])
++    valid = np.isfinite(x) & np.all(np.isfinite(ys), axis=0)
++    corr = np.full(len(shifts), np.nan)
++    if valid.sum() >= 20 and np.std(x[valid]) > 0:
++        for i, y in enumerate(ys):
++            if np.std(y[valid]) > 0:
++                corr[i] = np.corrcoef(x[valid], y[valid])[0, 1]
++    return shifts, corr, int(valid.sum())
++
++
++def integrate_vertical(data, bias=0., initial_velocity=0.):
++    t = feather_time(data)
++    return t, initial_velocity + cumulative_trapezoid(data[:, 8]-bias, t, initial=0.)
++
++
++def age_curve(data, grid, t0):
++    """Age of latest available source timestamp, with no look-ahead."""
++    rx = data[:, 2]-t0
++    require_increasing(rx, 'recorder reception')
++    latest = np.maximum.accumulate(data[:, 1]-t0)
++    j = np.searchsorted(rx, grid, side='right')-1
++    result = np.full(len(grid), np.nan)
++    ok = j >= 0
++    result[ok] = (grid[ok]-latest[j[ok]])*1000
++    return result
++
++
++def common_lag_curves(t_ref, ref, tests, grid_step=.02, max_lag=.6):
++    """Use exactly the same reference instants for every lag and test signal."""
++    shifts = np.arange(-round(max_lag/grid_step), round(max_lag/grid_step)+1)*grid_step
++    lo = max(t_ref[0], max(t[0]+max_lag for t, _ in tests.values()))
++    hi = min(t_ref[-1], min(t[-1]-max_lag for t, _ in tests.values()))
++    grid = np.arange(lo, hi, grid_step)
++    x = interp_valid(t_ref, ref, grid)
++    ys = {name: np.array([interp_valid(t, y, grid+d) for d in shifts])
++          for name, (t, y) in tests.items()}
++    valid = np.isfinite(x)
++    for y in ys.values():
++        valid &= np.all(np.isfinite(y), axis=0)
++    out = {}
++    for name, y in ys.items():
++        corr = np.full(len(shifts), np.nan)
++        if valid.sum() >= 20 and np.std(x[valid]) > 0:
++            for i, v in enumerate(y):
++                if np.std(v[valid]) > 0:
++                    corr[i] = np.corrcoef(x[valid], v[valid])[0, 1]
++        out[name] = (shifts, corr, int(valid.sum()))
++    return out
+diff --git a/Notebooks/imu_hpe_latency.ipynb b/Notebooks/imu_hpe_latency.ipynb
+new file mode 100644
+index 0000000..f6d2062
+--- /dev/null
++++ b/Notebooks/imu_hpe_latency.ipynb
+@@ -0,0 +1,342 @@
++{
++ "cells": [
++  {
++   "cell_type": "markdown",
++   "id": "c888dfa7",
++   "metadata": {},
++   "source": [
++    "# IMU–HPE | Timestamp validation, pipeline latency and freshness\n",
++    "\n",
++    "**Goal.** Compare how quickly MoveEnet and OF+KF make estimates available, separating packet delivery, source-to-recorder age and update frequency. The event packets provide a common reference for the two HPE branches. A YARP TX stamp is a source label, not necessarily publication time. Absolute source-to-recorder age requires synchronized clocks; exact matched-packet RX differences use the same recorder clock and do not require camera-to-PC synchronization. No additional stream is needed."
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "baa0ab13",
++   "metadata": {},
++   "source": [
++    "## Setup and data\n",
++    "\n",
++    "Set `SESSION` to the extracted folder, ZIP or TAR archive. The five existing streams are read without changing their logs. Times in cross-stream plots share one recorder origin; the Feather hardware clock is used for IMU integration. Left wrist = joint 8, following the original notebooks. The source definitions are from `src/bma400_reader.cpp`, `include/bma400_gravityfilter.h`, `src/event_camera_relay.cpp`, `src/moveEnetOFK_online.cpp` and `scripts/record_streams.sh` (branch `cleanup`)."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "09dc81ee",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "from pathlib import Path\n",
++    "import sys\n",
++    "# Permit launching the notebook from Notebooks/ or the repository root.\n",
++    "sys.path.insert(0, str(Path('Notebooks').resolve()))\n",
++    "import numpy as np\n",
++    "import pandas as pd\n",
++    "import matplotlib.pyplot as plt\n",
++    "from IPython.display import display\n",
++    "from imu_hpe_analysis import (G, LABELS, COLORS, STREAMS, find_session, read_session,\n",
++    "    imu_pairs, event_pairs, wrist_position, stats, require_increasing, feather_time,\n",
++    "    causal_derivatives, interp_valid, lag_curve, integrate_vertical, age_curve)\n",
++    "plt.rcParams.update({'figure.dpi': 110, 'font.size': 11, 'axes.grid': True,\n",
++    "                     'grid.alpha': .22, 'axes.spines.top': False, 'axes.spines.right': False})\n",
++    "SESSION = 'imu_hpe_20261204_110745_QkKyiB'\n",
++    "WRIST = 8\n",
++    "session = find_session(SESSION)\n",
++    "rows = read_session(session)\n",
++    "t0 = min(r[0, 2] for r in rows.values())\n",
++    "rx = {s: r[:, 2]-t0 for s, r in rows.items()}\n",
++    "tx = {s: r[:, 1]-t0 for s, r in rows.items()}\n",
++    "for s in STREAMS:\n",
++    "    require_increasing(rx[s], s + ' RX')\n",
++    "print('Recording:', session.name)"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "f96be89c",
++   "metadata": {},
++   "source": [
++    "## 1. Acquisition quality\n",
++    "**What:** number of recorded messages, duration, actual update rate $(N-1)/T$, sequence gaps, timestamp ordering, and median / 95th-percentile interarrival intervals. **Data:** header columns 0–2 from all five streams; each event row is a packet, not an individual event. **Why:** missing data, irregular updates and clock discontinuities affect timing comparisons. A sequence gap describes missing publications in the log, not necessarily lost sensor events; rate is not latency."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "a5233c9c",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "summary = []\n",
++    "for s, r in rows.items():\n",
++    "    intervals = np.diff(rx[s])*1000\n",
++    "    seq = np.diff(r[:, 0])\n",
++    "    summary.append({'Stream': LABELS[s], 'Messages': len(r), 'Duration (s)': rx[s][-1]-rx[s][0],\n",
++    "        'Rate (Hz)': (len(r)-1)/(rx[s][-1]-rx[s][0]), 'Missing sequence IDs': int(np.maximum(seq-1, 0).sum()),\n",
++    "        'Non-increasing sequence': int((seq <= 0).sum()), 'Non-increasing source time': int((np.diff(tx[s]) <= 0).sum()),\n",
++    "        'Median interval (ms)': np.median(intervals), 'P95 interval (ms)': np.percentile(intervals, 95)})\n",
++    "display(pd.DataFrame(summary).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "30dfe7f6",
++   "metadata": {},
++   "source": [
++    "### Interarrival times\n",
++    "**What:** successive recorder timestamps are subtracted, $1000(t_{rx,i}-t_{rx,i-1})$. **Data:** every stream's RX time. **How to read:** each panel has its own vertical scale; spikes show longer intervals between available updates. **Why:** reveals jitter, pauses and the actual output cadence independently of source clock alignment."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "1da32d04",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "fig, axes = plt.subplots(5, 1, figsize=(11, 9), sharex=True, constrained_layout=True)\n",
++    "for ax, s in zip(axes, STREAMS):\n",
++    "    ax.plot(rx[s][1:], np.diff(rx[s])*1000, '.', ms=2, color=COLORS[s])\n",
++    "    ax.set(title=LABELS[s], ylabel='Interval (ms)')\n",
++    "axes[-1].set_xlabel('Recorder elapsed time (s)')\n",
++    "plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "e1438b6f",
++   "metadata": {},
++   "source": [
++    "## 2. Apparent source-to-recorder age\n",
++    "**What:** $L=1000(t_{rx}-t_{source})$ in milliseconds. **Data:** event envelope time, HPE source time (latest packet for OF+KF; request image time for MoveEnet), and PC serial receipt time for both IMU streams. **Why:** this measures source-to-availability age only if the corresponding clocks are aligned. We cannot prove absolute alignment from these logs alone. IMU values exclude acquisition/USB before serial reception. Negative ages or jumps flag potential clock issues; positive ages do not prove synchronization."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "bf0fc31d",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "ages = {s: (rows[s][:, 2]-rows[s][:, 1])*1000 for s in STREAMS}\n",
++    "display(pd.DataFrame([{'Stream': LABELS[s], **stats(a), 'Min': np.min(a), 'Max': np.max(a),\n",
++    "                       'Negative': int((a < 0).sum())} for s, a in ages.items()]).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "54124630",
++   "metadata": {},
++   "source": [
++    "### Age over time\n",
++    "**What:** the same apparent ages in chronological order. **Data:** source and reception stamps. **Why:** unlike a mean, the plot exposes bursts of backlog or clock drift. The two IMU streams use a different source definition from the camera, so their absolute values are not comparable as hardware-to-output latency."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "662cd61a",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "fig, axes = plt.subplots(2, 1, figsize=(11, 6), sharex=True, constrained_layout=True)\n",
++    "for ax, group in zip(axes, [('imu','imu_filtered'), ('events','movenet','ofk')]):\n",
++    "    for s in group:\n",
++    "        ax.plot(rx[s], ages[s], '.', ms=2, label=LABELS[s], color=COLORS[s])\n",
++    "    ax.set_ylabel('Apparent age (ms)'); ax.legend()\n",
++    "axes[-1].set_xlabel('Recorder elapsed time (s)'); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "98ebf616",
++   "metadata": {},
++   "source": [
++    "## 3. Exact event-to-HPE association\n",
++    "**What:** match the source timestamps in `movenet` and `ofk` with the unique event-packet TX stamp, at the six-decimal precision stored by YARP. **Data:** packet header only; the binary AE payload is not decoded. **Why:** an exact match identifies the packet time used to label the estimate. Unmatched or ambiguous stamps are excluded, never replaced with the nearest packet. A match does not imply the estimator used only that packet."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "8969bfee",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "matched = {s: event_pairs(rows['events'], rows[s]) for s in ('movenet','ofk')}\n",
++    "display(pd.DataFrame([{'Method': LABELS[s], 'HPE messages': len(rows[s]), 'Exact matches': len(ih),\n",
++    "    'Unmatched': len(rows[s])-len(ih), 'Matched (%)': 100*len(ih)/len(rows[s])}\n",
++    "    for s, (ie, ih) in matched.items()]).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "3b96fb95",
++   "metadata": {},
++   "source": [
++    "### Relative event-to-output delay (same recorder clock)\n",
++    "**What:** $D=1000(t_{rx,HPE}-t_{rx,event})$ for each exact match. **Data:** the event and HPE RX stamps corresponding to the same event source time. **Why:** this removes a constant camera/PC clock offset and gives the additional time until the HPE estimate arrives relative to the parallel event recording. It is not pure compute time, because the two recording branches have different transport and scheduling delays; negative values are possible. The table summarizes the distributions in milliseconds."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "b4f1cd2c",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "relative = {s: 1000*(rows[s][ih,2]-rows['events'][ie,2]) for s,(ie,ih) in matched.items()}\n",
++    "display(pd.DataFrame([{'Method': LABELS[s], **stats(d), 'Negative': int((d<0).sum())}\n",
++    "                      for s,d in relative.items()]).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "aa43c481",
++   "metadata": {},
++   "source": [
++    "### Empirical distribution of relative delay\n",
++    "**What:** the empirical cumulative distribution (ECDF), the fraction of outputs with relative delay less than or equal to each value. **Data:** exact matched delays above. **Why:** a curve further left indicates earlier arrival relative to the corresponding event packet; the right tail reveals slow outputs. Each output contributes once, so this is not time-weighted freshness."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "50202749",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "fig, ax = plt.subplots(figsize=(9,4), constrained_layout=True)\n",
++    "for s,d in relative.items():\n",
++    "    x = np.sort(d); ax.step(x, np.arange(1,len(x)+1)/max(1,len(x)), where='post', label=LABELS[s], color=COLORS[s])\n",
++    "ax.set(xlabel='Relative delay (ms)', ylabel='Fraction of outputs', ylim=(0,1.02)); ax.legend(); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "a95f8243",
++   "metadata": {},
++   "source": [
++    "### Direct MoveEnet versus OF+KF on identical source timestamps\n",
++    "**What:** for the subset of source packet times shared by both HPE streams, subtract the OF+KF RX time from the MoveEnet RX time. **Data:** unique source-stamp matches present in the event recording for both methods. **Why:** compares availability for the very same source time, with no camera-to-PC offset and no need to estimate relative phase. Positive values mean OF+KF was received first. This subset can be small because the two streams have different schedules; it is not representative by construction."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "fc74e104",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "# Match only source times independently confirmed in the event log.\n",
++    "_, im = matched['movenet']; _, io = matched['ofk']\n",
++    "m, o = rows['movenet'][im], rows['ofk'][io]\n",
++    "km=np.rint(m[:,1]*1e6).astype(np.int64); ko=np.rint(o[:,1]*1e6).astype(np.int64)\n",
++    "# Exclude any duplicate source stamps to retain unambiguous one-to-one pairs.\n",
++    "_, mi, mc=np.unique(km,return_index=True,return_counts=True)\n",
++    "_, oi, oc=np.unique(ko,return_index=True,return_counts=True)\n",
++    "mi,oi=mi[mc==1],oi[oc==1]\n",
++    "_, a,b=np.intersect1d(km[mi],ko[oi],return_indices=True)\n",
++    "paired_hpe=1000*(m[mi[a],2]-o[oi[b],2])\n",
++    "display(pd.DataFrame([{'Comparison':'MoveEnet minus OF+KF RX',**stats(paired_hpe),\n",
++    "    'Positive (%)':100*np.mean(paired_hpe>0) if len(paired_hpe) else np.nan}]).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "4e03eb26",
++   "metadata": {},
++   "source": [
++    "## 4. Age of Information (AoI)\n",
++    "**What:** at recorder time $t$, use the latest source stamp among estimates already received, $u(t)=\\max_{i:t_{rx,i}\\leq t} t_{source,i}$, and calculate $1000(t-u(t))$. **Data:** both HPE streams, on their common reception interval with a 1 ms evaluation grid. **Why:** the robot may need an estimate between updates. This metric includes both source age on arrival and waiting for the next update. Absolute AoI requires aligned source and recorder clocks; the difference between branches cancels a shared additive offset. A fresh OF+KF timestamp does not guarantee a fresh independent neural detection or correct tracking."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "dedbe244",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "start = max(rx[s][0] for s in ('movenet','ofk'))\n",
++    "stop = min(rx[s][-1] for s in ('movenet','ofk'))\n",
++    "if stop <= start: raise ValueError('No common HPE reception interval')\n",
++    "grid = np.arange(start, stop, .001)\n",
++    "aoi = {s: age_curve(rows[s], grid, t0) for s in ('movenet','ofk')}\n",
++    "fig, axes = plt.subplots(2,1,figsize=(11,6),constrained_layout=True)\n",
++    "for ax in axes:\n",
++    "    for s,a in aoi.items(): ax.plot(grid,a,label=LABELS[s],color=COLORS[s],lw=1)\n",
++    "    ax.set(ylabel='Apparent AoI (ms)'); ax.legend()\n",
++    "axes[0].set_title('Full common interval'); axes[1].set_xlim(start,min(start+1,stop))\n",
++    "axes[1].set(title='First second (detail)',xlabel='Recorder elapsed time (s)'); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "bc2c2c9a",
++   "metadata": {},
++   "source": [
++    "### Time-weighted freshness summary\n",
++    "**What:** mean, median, P95/P99 and standard deviation of AoI on the uniform grid, plus MoveEnet minus OF+KF AoI. **Data:** same common interval for both methods. **Why:** each millisecond counts equally rather than weighting the method with more outputs more heavily. A positive difference means OF+KF carries a more recent source timestamp at that instant, not necessarily a better pose."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "12df6014",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "difference = aoi['movenet']-aoi['ofk']\n",
++    "display(pd.DataFrame([{'Method': LABELS[s], **stats(a)} for s,a in aoi.items()]\n",
++    "    + [{'Method':'MoveEnet minus OF+KF', **stats(difference)}]).round(3))\n",
++    "print(f'OF+KF has a more recent source stamp for {100*np.mean(difference>0):.1f}% of the common interval.')"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "4a5186ad",
++   "metadata": {},
++   "source": [
++    "### Freshness of the last valid wrist message\n",
++    "**What:** repeat AoI using only messages with a finite left-wrist coordinate and positive confidence. Evaluate both methods on the common interval after each has first received such a message. **Data:** HPE timestamps and wrist confidence (joint 8). **Why:** a new message can lack a usable wrist estimate, so counting all messages may overstate freshness for the task. This diagnostic treats the last valid message as cached even if a newer message marks the joint invalid; it does not assert that the current pose is valid or that confidence is accuracy."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "9f44e82e",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "valid_rows={s:rows[s][np.isfinite(wrist_position(rows[s],WRIST))] for s in ('movenet','ofk')}\n",
++    "if all(len(r) for r in valid_rows.values()):\n",
++    "    vg=grid[grid>=max(r[0,2]-t0 for r in valid_rows.values())]\n",
++    "    valid_age={s:age_curve(r,vg,t0) for s,r in valid_rows.items()}\n",
++    "else:\n",
++    "    vg=np.array([]); valid_age={s:np.array([]) for s in valid_rows}\n",
++    "display(pd.DataFrame([{'Method':LABELS[s], 'Valid wrist messages':len(valid_rows[s]),\n",
++    "    'Valid (%)':100*len(valid_rows[s])/len(rows[s]), **stats(valid_age[s])} for s in valid_rows]).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "9f1eb32e",
++   "metadata": {},
++   "source": [
++    "## Interpretation and limits\n",
++    "Compare the exact-packet relative delays first, then the time-weighted freshness. These are complementary measures of output availability, not absolute sensor-to-robot latency or tracking accuracy. Absolute ages depend on clock synchronization. The logs do not include internal processing timestamps, so neural inference, OF and KF execution time cannot be isolated. Repeat across sessions, motion conditions and computational loads before claiming a general advantage."
++   ]
++  }
++ ],
++ "metadata": {
++  "kernelspec": {
++   "display_name": "Python 3",
++   "language": "python",
++   "name": "python3"
++  }
++ },
++ "nbformat": 4,
++ "nbformat_minor": 5
++}
+diff --git a/Notebooks/imu_hpe_motion_response.ipynb b/Notebooks/imu_hpe_motion_response.ipynb
+new file mode 100644
+index 0000000..4cfe132
+--- /dev/null
++++ b/Notebooks/imu_hpe_motion_response.ipynb
+@@ -0,0 +1,271 @@
++{
++ "cells": [
++  {
++   "cell_type": "markdown",
++   "id": "facb7bf9",
++   "metadata": {},
++   "source": [
++    "# IMU–HPE | Exploratory motion-response timing\n",
++    "\n",
++    "**Goal.** Compare how the two HPE outputs represent motion changes, without assuming perfect periodicity or recording a velocity stream. We distinguish relative HPE waveform lag from IMU–HPE acceleration agreement. These are effective waveform offsets, not isolated processing latency. Read the latency notebook for direct timestamp-based comparisons."
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "da25d6a9",
++   "metadata": {},
++   "source": [
++    "## Setup and data\n",
++    "\n",
++    "Set `SESSION` to the extracted folder, ZIP or TAR archive. The five existing streams are read without changing their logs. Times in cross-stream plots share one recorder origin; the Feather hardware clock is used for IMU integration. Left wrist = joint 8, following the original notebooks. The source definitions are from `src/bma400_reader.cpp`, `include/bma400_gravityfilter.h`, `src/event_camera_relay.cpp`, `src/moveEnetOFK_online.cpp` and `scripts/record_streams.sh` (branch `cleanup`)."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "1c186100",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "from pathlib import Path\n",
++    "import sys\n",
++    "# Permit launching the notebook from Notebooks/ or the repository root.\n",
++    "sys.path.insert(0, str(Path('Notebooks').resolve()))\n",
++    "import numpy as np\n",
++    "import pandas as pd\n",
++    "import matplotlib.pyplot as plt\n",
++    "from IPython.display import display\n",
++    "from imu_hpe_analysis import (G, LABELS, COLORS, STREAMS, find_session, read_session,\n",
++    "    imu_pairs, event_pairs, wrist_position, stats, require_increasing, feather_time,\n",
++    "    causal_derivatives, interp_valid, lag_curve, integrate_vertical, age_curve, common_lag_curves)\n",
++    "plt.rcParams.update({'figure.dpi': 110, 'font.size': 11, 'axes.grid': True,\n",
++    "                     'grid.alpha': .22, 'axes.spines.top': False, 'axes.spines.right': False})\n",
++    "SESSION = 'imu_hpe_20261204_110745_QkKyiB'\n",
++    "WRIST = 8\n",
++    "session = find_session(SESSION)\n",
++    "rows = read_session(session)\n",
++    "t0 = min(r[0, 2] for r in rows.values())\n",
++    "rx = {s: r[:, 2]-t0 for s, r in rows.items()}\n",
++    "tx = {s: r[:, 1]-t0 for s, r in rows.items()}\n",
++    "for s in STREAMS:\n",
++    "    require_increasing(rx[s], s + ' RX')\n",
++    "print('Recording:', session.name)"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "4e641015",
++   "metadata": {},
++   "source": [
++    "## 1. Compare HPE trajectories on arrival time\n",
++    "**What:** plot upward wrist position $-y_8$ at the moment each estimate becomes available to the recorder. **Data:** raw MoveEnet and OF+KF positions, masking confidence zero. **Why:** both estimates share image units and coordinate convention, so visible differences in turning points or updates can be compared without IMU coordinate conversion. Neither HPE stream is independent ground truth."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "484fb650",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "pos={s:wrist_position(rows[s],WRIST) for s in ('movenet','ofk')}\n",
++    "fig,ax=plt.subplots(figsize=(11,4.5),constrained_layout=True)\n",
++    "for s,y in pos.items(): ax.plot(rx[s],y,'.-' if s=='movenet' else '-',label=LABELS[s],color=COLORS[s])\n",
++    "ax.set(xlabel='Recorder elapsed time (s)',ylabel='Upward wrist position (px)'); ax.legend(); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "8a65f2a2",
++   "metadata": {},
++   "source": [
++    "## 2. Comparable acceleration signals\n",
++    "**What:** estimate image acceleration from the second derivative of a trailing quadratic fit (0.85 s by default), using actual HPE source timestamps. Compare with IMU filtered vertical acceleration in its own units. **Data:** HPE position and filtered IMU column 8. **Why:** acceleration vs acceleration avoids integration drift; it is physically comparable up to a positive scale only for a fixed, approximately vertically aligned camera, near-constant depth and matching tracked point. These assumptions are not verified here. The trailing fit uses past samples only, and can itself distort peaks or introduce effective delay."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "bada77a0",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "WINDOW=.85\n",
++    "acc={s:causal_derivatives(tx[s],pos[s],WINDOW)[1] for s in pos}\n",
++    "fig,axes=plt.subplots(2,1,figsize=(11,6),sharex=True,constrained_layout=True)\n",
++    "axes[0].plot(rx['imu_filtered'],rows['imu_filtered'][:,8],color=COLORS['imu_filtered'],label='IMU filtered')\n",
++    "for s,a in acc.items(): axes[1].plot(rx[s],a,'.-' if s=='movenet' else '-',label=LABELS[s],color=COLORS[s])\n",
++    "axes[0].set_ylabel('Acceleration (m/s²)'); axes[1].set(ylabel='Derived acceleration (px/s²)',xlabel='Recorder elapsed time (s)')\n",
++    "for ax in axes: ax.legend()\n",
++    "plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "186f82d7",
++   "metadata": {},
++   "source": [
++    "## 3. Lag correlation on a fixed support\n",
++    "**What:** calculate Pearson correlation $r(\\ell)=\\mathrm{corr}(x(t),y(t+\\ell))$ for lags from −0.6 to +0.6 s, in 20 ms steps. A positive lag means the test signal follows the reference. **Data:** (a) MoveEnet vs OF+KF position; (b) IMU vs each HPE acceleration. Use offline linear interpolation only between adjacent valid observations, excluding gaps and extrapolation. For each curve use the same valid reference times for all candidate lags; the two IMU comparisons also share exactly the same reference instants. **Why:** finds a descriptive offset in waveform shape. Lag precision is limited by original sampling, not grid spacing; clock, geometry, derivative fit and shared corrections affect the result. A boundary maximum, weak correlation or insufficient valid data is inconclusive. No absolute phase or periodicity assumption is needed."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "01db8b30",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "LAG_STEP=.02; MAX_LAG=.6\n",
++    "# Use arrival time for availability comparisons; differentiation used source time above.\n",
++    "curves={'OF+KF relative to MoveEnet':lag_curve(rx['movenet'],pos['movenet'],rx['ofk'],pos['ofk'],LAG_STEP,MAX_LAG)}\n",
++    "curves.update(common_lag_curves(rx['imu_filtered'],rows['imu_filtered'][:,8],\n",
++    "    {LABELS[s]+' relative to IMU':(rx[s],a) for s,a in acc.items()},LAG_STEP,MAX_LAG))\n",
++    "fig,axes=plt.subplots(2,1,figsize=(10,6),sharex=True,constrained_layout=True)\n",
++    "for ax,keys in zip(axes,[[next(iter(curves))],list(curves)[1:]]):\n",
++    "    for k in keys:\n",
++    "        lag,c,n=curves[k]; ax.plot(lag*1000,c,label=k)\n",
++    "    ax.axvline(0,color='gray',ls=':'); ax.set(ylabel='Pearson r',ylim=(-1.05,1.05)); ax.legend()\n",
++    "axes[-1].set_xlabel('Lag (ms; positive = test follows reference)'); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "5e7bccc0",
++   "metadata": {},
++   "source": [
++    "### Best descriptive lag and reliability indicators\n",
++    "**What:** report the largest positive-signed correlation (not absolute correlation), lag at its maximum, correlation at zero, common grid sample count and whether the maximum is on the search boundary. **Data:** preceding lag curves. **Why:** distinguish a plausible interior peak from a weak, ambiguous or truncated result. Samples on a dense interpolated grid are not independent; do not attach a significance test or compare lags as exact milliseconds. Both IMU comparisons share the same valid time support."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "3c66e17f",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "def summarize_lag(label,curve):\n",
++    "    lag,c,n=curve\n",
++    "    if not np.isfinite(c).any():\n",
++    "        return {'Comparison':label,'Grid samples':n,'Best lag (ms)':np.nan,'Peak r':np.nan,'Zero-lag r':np.nan,'Boundary peak':None}\n",
++    "    i=np.nanargmax(c)\n",
++    "    return {'Comparison':label,'Grid samples':n,'Best lag (ms)':1000*lag[i],'Peak r':c[i],\n",
++    "            'Zero-lag r':c[np.argmin(abs(lag))],'Boundary peak':i in (0,len(lag)-1)}\n",
++    "display(pd.DataFrame([summarize_lag(k,v) for k,v in curves.items()]).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "ce7f0b3d",
++   "metadata": {},
++   "source": [
++    "## 4. Sensitivity to numerical differentiation\n",
++    "**What:** repeat acceleration-based lag analysis with three trailing windows (0.65, 0.85, 1.05 s) for both methods. **Data:** the same HPE positions and IMU acceleration. **Why:** a timing result that changes strongly with the derivative window is not robust. Different windows may invalidate different portions of the recording; this table is a sensitivity check, not a way to select the most favorable result."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "71bd44ff",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "checks=[]\n",
++    "for window in (.65,.85,1.05):\n",
++    "    derived={LABELS[s]:(rx[s],causal_derivatives(tx[s],y,window)[1]) for s,y in pos.items()}\n",
++    "    result=common_lag_curves(rx['imu_filtered'],rows['imu_filtered'][:,8],derived,LAG_STEP,MAX_LAG)\n",
++    "    for label,curve in result.items():\n",
++    "        checks.append({'Window (s)':window,**summarize_lag(label,curve)})\n",
++    "display(pd.DataFrame(checks).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "08d4f9c2",
++   "metadata": {},
++   "source": [
++    "## 5. HPE-only motion-reversal response (optional proxy)\n",
++    "**What:** detect a reversal when the trailing-fit vertical velocity crosses from above +20 px/s to below −20 px/s, or vice versa. A dead band prevents small zero-crossing noise from creating repeated detections. **Data:** the same HPE wrist positions, their source times and the reception timestamps of the estimates that first confirm the new direction. **Why:** tests responsiveness to individual changes in direction without assuming regular cycles. The threshold is an illustrative, configurable choice, not a calibrated detector. Markers represent *confirmation times*, not the exact physical extrema, and include derivative and sampling delay. No IMU reversal labels are inferred from the drifting integral."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "ee5aa081",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "REVERSAL_THRESHOLD=20.0  # px/s; choose before comparing methods\n",
++    "PAIR_WINDOW=.6  # maximum permitted difference in detection time (s)\n",
++    "def detect_reversals(t, v, threshold):\n",
++    "    # Preserve state within valid runs; never infer a reversal across a gap.\n",
++    "    direction=0\n",
++    "    detected=[]\n",
++    "    gap=3*np.median(np.diff(t))\n",
++    "    for i,(time,value) in enumerate(zip(t,v)):\n",
++    "        if i and time-t[i-1]>gap: direction=0\n",
++    "        if not np.isfinite(value):\n",
++    "            direction=0\n",
++    "            continue\n",
++    "        new=1 if value>threshold else -1 if value < -threshold else 0\n",
++    "        if not new: continue\n",
++    "        if direction and new!=direction: detected.append((i,time,new))\n",
++    "        direction=new\n",
++    "    return detected\n",
++    "rev={s:detect_reversals(rx[s],causal_derivatives(tx[s],y,WINDOW)[0],REVERSAL_THRESHOLD)\n",
++    "     for s,y in pos.items()}\n",
++    "fig,ax=plt.subplots(figsize=(11,4.5),constrained_layout=True)\n",
++    "for s,y in pos.items():\n",
++    "    ax.plot(rx[s],y,'.-' if s=='movenet' else '-',label=LABELS[s],color=COLORS[s])\n",
++    "    for i,time,direction in rev[s]:\n",
++    "        ax.scatter(time,y[i],marker='^' if direction>0 else 'v',s=65,color=COLORS[s],edgecolor='black',zorder=4)\n",
++    "ax.set(xlabel='Recorder elapsed time (s)',ylabel='Upward wrist position (px)',title='Reversal confirmation: triangle points toward the new direction'); ax.legend(); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "6317aa24",
++   "metadata": {},
++   "source": [
++    "### Paired reversal confirmations\n",
++    "**What:** match reversals of the same new direction within ±0.6 s, accepting only mutually unique pairs. Report counts and the distribution of OF+KF minus MoveEnet confirmation time. **Data:** the detection times in the previous plot. **Why:** quantifies whether one HPE output represents direction changes earlier than the other in this session. Missing or ambiguous detections remain unmatched. A positive offset means OF+KF confirms later. The result is algorithm- and threshold-dependent, not a measured physical onset or pipeline compute delay."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "3d01e6c2",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "left,right=rev['movenet'],rev['ofk']\n",
++    "candidate=[(i,j) for i,(_,a,d) in enumerate(left) for j,(_,b,e) in enumerate(right)\n",
++    "           if d==e and abs(a-b)<=PAIR_WINDOW]\n",
++    "pairs=[(i,j) for i,j in candidate if sum(k==i for k,l in candidate)==1 and sum(l==j for k,l in candidate)==1]\n",
++    "reversal_delay=np.array([1000*(right[j][1]-left[i][1]) for i,j in pairs])\n",
++    "display(pd.DataFrame([{'MoveEnet detections':len(left),'OF+KF detections':len(right),\n",
++    "    'Paired':len(pairs),'MoveEnet unmatched':len(left)-len(pairs),'OF+KF unmatched':len(right)-len(pairs),\n",
++    "    **stats(reversal_delay)}]).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "e5316bb9",
++   "metadata": {},
++   "source": [
++    "## Interpretation and next experiment\n",
++    "Use the position lag as a relative waveform comparison, not a measure of processing latency. IMU acceleration agreement is preliminary until camera geometry, sensor direction and timing are independently verified. For a genuine onset/reversal benchmark, record independently identified stationary periods and distinct movement transitions, predefine detection thresholds and pair physical events on a common clock. This recording does not provide external onset labels or a verified initial velocity, so we do not manufacture such latencies from arbitrary peaks. No direct optical-flow velocity is available."
++   ]
++  }
++ ],
++ "metadata": {
++  "kernelspec": {
++   "display_name": "Python 3",
++   "language": "python",
++   "name": "python3"
++  }
++ },
++ "nbformat": 4,
++ "nbformat_minor": 5
++}
+diff --git a/Notebooks/imu_hpe_velocity_validation.ipynb b/Notebooks/imu_hpe_velocity_validation.ipynb
+new file mode 100644
+index 0000000..a6c8ef2
+--- /dev/null
++++ b/Notebooks/imu_hpe_velocity_validation.ipynb
+@@ -0,0 +1,223 @@
++{
++ "cells": [
++  {
++   "cell_type": "markdown",
++   "id": "593c054e",
++   "metadata": {},
++   "source": [
++    "# IMU–HPE | Exploratory velocity consistency\n",
++    "\n",
++    "**Goal.** Compare an integrated estimate of vertical IMU velocity with velocities derived offline from the two recorded HPE position streams. These are **not direct optical-flow velocities**. Camera projection and unknown initial IMU velocity prevent an absolute metric comparison. The movement may be irregular; no sinusoid or zero-net-velocity constraint is imposed."
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "ca4b5821",
++   "metadata": {},
++   "source": [
++    "## Setup and data\n",
++    "\n",
++    "Set `SESSION` to the extracted folder, ZIP or TAR archive. The five existing streams are read without changing their logs. Times in cross-stream plots share one recorder origin; the Feather hardware clock is used for IMU integration. Left wrist = joint 8, following the original notebooks. The source definitions are from `src/bma400_reader.cpp`, `include/bma400_gravityfilter.h`, `src/event_camera_relay.cpp`, `src/moveEnetOFK_online.cpp` and `scripts/record_streams.sh` (branch `cleanup`)."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "efdc649c",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "from pathlib import Path\n",
++    "import sys\n",
++    "# Permit launching the notebook from Notebooks/ or the repository root.\n",
++    "sys.path.insert(0, str(Path('Notebooks').resolve()))\n",
++    "import numpy as np\n",
++    "import pandas as pd\n",
++    "import matplotlib.pyplot as plt\n",
++    "from IPython.display import display\n",
++    "from imu_hpe_analysis import (G, LABELS, COLORS, STREAMS, find_session, read_session,\n",
++    "    imu_pairs, event_pairs, wrist_position, stats, require_increasing, feather_time,\n",
++    "    causal_derivatives, interp_valid, lag_curve, integrate_vertical, age_curve)\n",
++    "plt.rcParams.update({'figure.dpi': 110, 'font.size': 11, 'axes.grid': True,\n",
++    "                     'grid.alpha': .22, 'axes.spines.top': False, 'axes.spines.right': False})\n",
++    "SESSION = 'imu_hpe_20261204_110745_QkKyiB'\n",
++    "WRIST = 8\n",
++    "session = find_session(SESSION)\n",
++    "rows = read_session(session)\n",
++    "t0 = min(r[0, 2] for r in rows.values())\n",
++    "rx = {s: r[:, 2]-t0 for s, r in rows.items()}\n",
++    "tx = {s: r[:, 1]-t0 for s, r in rows.items()}\n",
++    "for s in STREAMS:\n",
++    "    require_increasing(rx[s], s + ' RX')\n",
++    "print('Recording:', session.name)"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "f98ee377",
++   "metadata": {},
++   "source": [
++    "## 1. Integration assumptions\n",
++    "The filter reports an estimated upward linear acceleration in m/s². Using Feather time (microseconds converted to seconds), trapezoidal integration approximates $v(t)-v(t_0)=\\int a_v(t)dt$. A bias produces drift proportional to elapsed time. The default initial velocity is zero solely to display **change in velocity**, not an assumption of rest. Set `STATIC_INTERVAL` only if you independently know that the wrist was stationary; it is used to estimate a constant acceleration bias, never inferred from the recording mean."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "fe9af321",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "STATIC_INTERVAL = None  # e.g. (0.0, 2.0) in Feather elapsed seconds, only if verified stationary\n",
++    "WINDOW = .85  # seconds; same trailing fit duration for both HPE streams\n",
++    "f=rows['imu_filtered']; ft=feather_time(f)\n",
++    "bias=0.\n",
++    "if STATIC_INTERVAL is not None:\n",
++    "    mask=(ft>=STATIC_INTERVAL[0])&(ft<=STATIC_INTERVAL[1])\n",
++    "    if mask.sum()<10: raise ValueError('Not enough independently verified static samples')\n",
++    "    bias=float(np.mean(f[mask,8]))\n",
++    "_, velocity=integrate_vertical(f,bias=bias)\n",
++    "print(f'Acceleration bias correction: {bias:.4f} m/s²')"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "ea5565f7",
++   "metadata": {},
++   "source": [
++    "### Integration and accumulated change in velocity\n",
++    "**What:** filtered vertical acceleration and its trapezoidal integral, using actual Feather intervals. **Data:** filtered columns 3 and 8. **Why:** large accumulated changes may indicate gravity estimation error or integration drift, but cannot be attributed to bias without boundary conditions. The lower curve is in m/s and is relative to the starting velocity."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "97b60515",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "fig,axes=plt.subplots(2,1,figsize=(11,6),sharex=True,constrained_layout=True)\n",
++    "axes[0].plot(ft,f[:,8],label='Logged'); axes[0].plot(ft,f[:,8]-bias,ls='--',label='Used for integration'); axes[0].legend()\n",
++    "axes[0].set(ylabel='Acceleration (m/s²)'); axes[1].plot(ft,velocity,color=COLORS['imu_filtered']); axes[1].axhline(0,color='gray',ls=':')\n",
++    "axes[1].set(xlabel='Feather elapsed time (s)',ylabel='Change in velocity (m/s)'); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "3780b3f9",
++   "metadata": {},
++   "source": [
++    "### Integration drift sensitivity\n",
++    "**What:** repeat the integration with assumed additional constant biases of −0.1, 0 and +0.1 m/s²; table reports final velocity change and its difference from the default. **Data:** the same filtered IMU signal and Feather time. **Why:** illustrates how small biases accumulate. These are sensitivity scenarios, not measured sensor biases."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "40b10817",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "display(pd.DataFrame([{'Extra assumed bias (m/s²)':b, 'Final change (m/s)':integrate_vertical(f,bias+b)[1][-1],\n",
++    "    'Difference from default (m/s)':-b*ft[-1]} for b in (-.1,0.,.1)]).round(4))\n",
++    "print(f\"Unconstrained final change in velocity: {velocity[-1]:.3f} m/s; verify physical plausibility before using it as a reference.\")"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "590f8007",
++   "metadata": {},
++   "source": [
++    "## 2. HPE velocity derived from position\n",
++    "**What:** fit a quadratic to each trailing 0.85 s source-time window and evaluate its first derivative at the newest sample. **Data:** upward left-wrist image coordinate $-y_8$ from `movenet` and `ofk`; zero-confidence observations and large gaps invalidate a fit. **Why:** using a shared time support reduces noise without future samples, but differentiation and sparse MoveEnet observations still distort motion. Velocity is in px/s. Plot at output reception time to represent availability, not the timestamp of physical motion."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "2c04d342",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "vel={}; acc_hpe={}\n",
++    "for s in ('movenet','ofk'):\n",
++    "    vel[s],acc_hpe[s]=causal_derivatives(tx[s],wrist_position(rows[s],WRIST),WINDOW)\n",
++    "fig,axes=plt.subplots(2,1,figsize=(11,6),sharex=True,constrained_layout=True)\n",
++    "for s in ('movenet','ofk'):\n",
++    "    axes[0].plot(rx[s],wrist_position(rows[s],WRIST),'.-' if s=='movenet' else '-',label=LABELS[s],color=COLORS[s])\n",
++    "    axes[1].plot(rx[s],vel[s],'.-' if s=='movenet' else '-',label=LABELS[s],color=COLORS[s])\n",
++    "axes[0].set_ylabel('Upward position (px)'); axes[1].set(ylabel='Derived velocity (px/s)',xlabel='Recorder elapsed time (s)')\n",
++    "for ax in axes: ax.legend()\n",
++    "plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "68e495e8",
++   "metadata": {},
++   "source": [
++    "## 3. Shape comparison (no metric conversion)\n",
++    "**What:** standardize each signal by subtracting its mean and dividing by its standard deviation over the common reception interval. **Data:** integrated filtered IMU and two derived HPE velocities; no temporal shifting or detrending is applied. **Why:** compare changes of waveform despite different units. Standardization removes constant offsets and scale, not drift. Camera tilt/depth, sensor rotation and initial velocity remain unknown. The plot is descriptive, not a velocity accuracy measurement."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "9b5c1bf6",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "lo=max(rx[s][0] for s in ('imu_filtered','movenet','ofk')); hi=min(rx[s][-1] for s in ('imu_filtered','movenet','ofk'))\n",
++    "fig,ax=plt.subplots(figsize=(11,4.5),constrained_layout=True)\n",
++    "for s,y in [('imu_filtered',velocity),*vel.items()]:\n",
++    "    ok=(rx[s]>=lo)&(rx[s]<=hi)&np.isfinite(y)\n",
++    "    if ok.sum()>1 and np.std(y[ok])>0:\n",
++    "        z=(y-np.mean(y[ok]))/np.std(y[ok]); ax.plot(rx[s],np.where(ok,z,np.nan),'.-' if s=='movenet' else '-',label=LABELS[s],color=COLORS[s])\n",
++    "ax.set(xlabel='Recorder elapsed time (s)',ylabel='Standardized velocity'); ax.legend(); plt.show()"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "25776018",
++   "metadata": {},
++   "source": [
++    "### Velocity availability and zero-lag association\n",
++    "**What:** count valid derivative estimates and compute Pearson correlation at equal recorder times using a 20 ms offline grid, interpolating only between adjacent valid observations. **Data:** integrated IMU and both HPE velocities on a shared valid mask. **Why:** a low correlation can reflect drift, geometry or derivative noise; a high correlation is not proof of metric accuracy. The fine grid does not create independent MoveEnet measurements."
++   ]
++  },
++  {
++   "cell_type": "code",
++   "execution_count": null,
++   "id": "9aafaf1e",
++   "metadata": {},
++   "outputs": [],
++   "source": [
++    "grid=np.arange(lo,hi,.02)\n",
++    "series={'imu_filtered':interp_valid(rx['imu_filtered'],velocity,grid),**{s:interp_valid(rx[s],v,grid) for s,v in vel.items()}}\n",
++    "valid=np.logical_and.reduce([np.isfinite(v) for v in series.values()])\n",
++    "def corr(a,b):\n",
++    "    return np.corrcoef(a,b)[0,1] if len(a)>2 and np.std(a)>0 and np.std(b)>0 else np.nan\n",
++    "display(pd.DataFrame([{'Method':LABELS[s],'Native valid velocities':int(np.isfinite(v).sum()),\n",
++    " 'Common grid samples':int(valid.sum()),'Correlation with IMU':corr(series['imu_filtered'][valid],series[s][valid])} for s,v in vel.items()]).round(3))"
++   ]
++  },
++  {
++   "cell_type": "markdown",
++   "id": "5b0f12f1",
++   "metadata": {},
++   "source": [
++    "## Interpretation and limits\n",
++    "Do not interpret the integrated IMU as ground-truth velocity or fit a physical px/m scale without independent geometry and calibration. If integration drift dominates, the acceleration-domain comparison in the motion-response notebook avoids integration. An actual optical-flow or tracker-velocity comparison would require a separately logged velocity port, intentionally outside the current scope."
++   ]
++  }
++ ],
++ "metadata": {
++  "kernelspec": {
++   "display_name": "Python 3",
++   "language": "python",
++   "name": "python3"
++  }
++ },
++ "nbformat": 4,
++ "nbformat_minor": 5
++}
